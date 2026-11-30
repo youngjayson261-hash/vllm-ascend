@@ -347,6 +347,10 @@ def _wrap_sample_tokens(fn):
 # --- per-module patches -----------------------------------------------------
 def _p_core_model_runner(m):
     _patch_method(m.GPUModelRunner, "prepare_inputs", "prepare_inputs")
+    # The step prologue: pre-run ahead of the width read-back when tau gears are on.
+    _patch_method(m.GPUModelRunner, "add_requests", "prologue.add_requests")
+    _patch_method(m.GPUModelRunner, "update_requests", "prologue.update_requests")
+    _patch_method(m.GPUModelRunner, "finish_requests", "prologue.finish_requests")
     if getattr(m.GPUModelRunner.sample_tokens, "_dv_timing_name", None) is None:
         m.GPUModelRunner.sample_tokens = _wrap_sample_tokens(m.GPUModelRunner.sample_tokens)
     _patch_module_attr(m, "dispatch_cg_and_sync_dp", "dispatch", after=_cb_dispatch)
@@ -362,6 +366,15 @@ def _p_npu_model_runner(m):
     _patch_method(m.NPUModelRunner, "_narrow_to_admitted_width", "narrow", after=_cb_narrow)
     _patch_method(m.NPUModelRunner, "_prepare_inputs_impl", "prepare_inputs_impl")
     _patch_method(m.NPUModelRunner, "prepare_attn", "prepare_attn")
+    _patch_method(m.NPUModelRunner, "_prepare_attn_impl", "prepare_attn_impl")
+    _patch_method(m.NPUModelRunner, "gather_batch_req_state", "gather")
+    # Capacity pre-run (tau gears): prologue + capacity inputs before the
+    # read-back, narrow inputs derived from them after it.
+    _patch_method(m.NPUModelRunner, "_run_request_prologue", "prerun_prologue")
+    _patch_method(m.NPUModelRunner, "_prerun_capacity", "prerun_capacity")
+    _patch_method(m.NPUModelRunner, "_prerun_narrow", "prerun_narrow")
+    _patch_method(m.NPUModelRunner, "_derive_narrowed_inputs", "prerun_derive")
+    _patch_method(m.NPUModelRunner, "_verify_prerun", "prerun_verify")
     _patch_method(m.NPUModelRunner, "postprocess_sampled", "postprocess_sampled")
     _patch_method(m.NPUModelRunner, "postprocess_num_computed_tokens", "postprocess_num_computed")
 
