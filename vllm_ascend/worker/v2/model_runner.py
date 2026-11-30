@@ -899,7 +899,7 @@ class NPUModelRunner(GPUModelRunner):
             gears=getattr(self.cudagraph_manager, "admitted_gears", ()),
         )
         self._admitted_stats.record(admitted, width)
-        if self._admitted_stats.steps % 200 == 0:
+        if self._admitted_stats.steps % 50 == 0:
             logger.info("tau admitted nodes: %s", self._admitted_stats.summary())
         if width is None:
             return scheduler_output

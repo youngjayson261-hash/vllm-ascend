@@ -26,6 +26,7 @@ from __future__ import annotations
 import copy
 from collections import Counter
 from collections.abc import Mapping, Sequence
+from itertools import groupby
 from typing import Any
 
 import torch
@@ -41,6 +42,85 @@ def gear_for(width: int, gears: Sequence[int]) -> int | None:
         if gear >= width:
             return gear
     return None
+
+
+def gear_widths(sizes: Sequence[int], query_len: int) -> tuple[int, ...]:
+    """Tree widths the graphs captured at ``sizes`` can verify with, ascending.
+
+    Every capture size up to the full ``query_len`` is a per-request width of
+    the tree layout (``1 + 16 j``). The 1-row graph is left out: it has no
+    draft row, so it is the plain decode path rather than a tree verification,
+    and a step that admitted nothing takes the smallest tree gear instead.
+    """
+    return tuple(sorted({int(s) for s in sizes if 1 < s <= query_len}))
+
+
+def gear_layouts(
+    sizes: Sequence[int], gears: Sequence[int], max_num_reqs: int
+) -> list[tuple[int, int, int]]:
+    """``(num_tokens, num_reqs, uniform_token_count)`` of every graph to capture.
+
+    A graph of ``s`` tokens captured for gear ``w`` runs ``s // w`` requests of
+    ``w`` rows each, so every size is captured once per gear that splits it
+    into at most ``max_num_reqs`` requests. A batch of ``r`` requests at gear
+    ``w`` then takes the smallest captured graph with ``r * w <= s``.
+    """
+    layouts: list[tuple[int, int, int]] = []
+    for s in sorted({int(n) for n in sizes}):
+        for w in gears:
+            num_reqs, remainder = divmod(s, w)
+            if not remainder and 0 < num_reqs <= max_num_reqs:
+                layouts.append((s, num_reqs, w))
+    return layouts
+
+
+def served_gears(descs: Sequence[Any], query_len: int, max_num_reqs: int) -> tuple[int, ...]:
+    """Gear widths the captured graphs can serve for every batch size.
+
+    A batch of ``r`` requests at gear ``w`` needs a graph that splits into
+    ``n >= r`` requests of ``w`` rows, so the gear is served as long as the
+    graph for ``max_num_reqs`` requests exists. A gear without it is left out:
+    narrowing to it would run the batch eagerly, slower than the full graph.
+    """
+    return tuple(
+        sorted(
+            {
+                int(d.uniform_token_count)
+                for d in descs
+                if d.uniform_token_count is not None
+                and d.uniform_token_count < query_len
+                and d.num_reqs == max_num_reqs
+            }
+        )
+    )
+
+
+def token_keyed_candidates(
+    descs: Sequence[Any], lora_cases: Sequence[int]
+) -> dict[tuple[int, int], list[Any]]:
+    """Dispatch table of token-keyed graphs: ``(num_tokens, lora)`` -> graphs.
+
+    Mirrors ``CudaGraphManager._init_candidates``: a batch of ``t`` tokens
+    takes the graphs of the smallest captured token count that is at least
+    ``t``, tried by request count, and the compatibility check keeps the first
+    one whose uniform width and request capacity match the batch. A batch
+    whose own token count is not a captured size therefore only fits when the
+    next larger size has a graph of its width, which is why narrowed batches
+    always run at a captured gear.
+    """
+    table: dict[tuple[int, int], list[Any]] = {}
+    for lora in lora_cases:
+        start = 0
+        sorted_descs = sorted(
+            (d for d in descs if d.num_active_loras == lora),
+            key=lambda d: (d.num_tokens, d.num_reqs),
+        )
+        for num_tokens, group in groupby(sorted_descs, key=lambda d: d.num_tokens):
+            matching = list(group)
+            for i in range(start, num_tokens + 1):
+                table.setdefault((i, lora), []).extend(matching)
+            start = num_tokens + 1
+    return table
 
 
 def resolve_narrowed_width(
@@ -137,11 +217,18 @@ class AdmittedCountReadback:
         return dict(zip(self.req_ids, self.cpu[: len(self.req_ids)].tolist(), strict=True))
 
 
+def _width_key(item: tuple[int | None, int]) -> tuple[bool, int]:
+    """Sort resolved widths ascending, with the full width (``None``) last."""
+    width, _ = item
+    return (width is None, width or 0)
+
+
 class AdmittedWidthStats:
     """Running histogram of admitted counts and of the widths they resolved to."""
 
     def __init__(self) -> None:
         self.counts: Counter[int] = Counter()
+        self.widths: Counter[int] = Counter()
         self.steps = 0
         self.narrowed_steps = 0
 
@@ -149,6 +236,7 @@ class AdmittedWidthStats:
         self.steps += 1
         self.narrowed_steps += width is not None
         self.counts.update(admitted.values())
+        self.widths[width] += 1
 
     def summary(self) -> str:
         total = sum(self.counts.values())
@@ -164,8 +252,12 @@ class AdmittedWidthStats:
                 median = k
                 break
         le = lambda bound: sum(c for k, c in ordered if k <= bound)  # noqa: E731
+        widths = ",".join(
+            f"{'full' if width is None else width}:{count}"
+            for width, count in sorted(self.widths.items(), key=_width_key)
+        )
         return (
             f"steps={self.steps} narrowed={self.narrowed_steps} reqs={total} "
             f"mean={mean:.1f} median={median} min={ordered[0][0]} max={ordered[-1][0]} "
-            f"k<=16:{le(16)} k<=32:{le(32)} k<=48:{le(48)}"
+            f"k<=16:{le(16)} k<=32:{le(32)} k<=48:{le(48)} widths={widths}"
         )

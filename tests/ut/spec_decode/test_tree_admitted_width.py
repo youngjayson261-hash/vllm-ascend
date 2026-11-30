@@ -6,6 +6,7 @@ import importlib.util
 import sys
 import unittest
 from pathlib import Path
+from types import SimpleNamespace
 from unittest import mock
 
 import torch
@@ -244,6 +245,123 @@ class TestAdmittedWidthStats(unittest.TestCase):
         self.assertIn("median=3", summary)
         self.assertIn("min=2 max=40", summary)
         self.assertIn("k<=16:2 k<=32:3 k<=48:4", summary)
+
+    def test_summary_widths(self):
+        stats = admitted.AdmittedWidthStats()
+        stats.record({"a": 3}, 17)
+        stats.record({"b": 3}, None)
+        stats.record({"c": 40}, 49)
+        self.assertIn("widths=17:1,49:1,full:1", stats.summary())
+
+
+def _desc(num_tokens, num_reqs, uniform_token_count, num_active_loras=0):
+    """Stand-in for ``BatchExecutionDescriptor``."""
+    return SimpleNamespace(
+        num_tokens=num_tokens,
+        num_reqs=num_reqs,
+        uniform_token_count=uniform_token_count,
+        num_active_loras=num_active_loras,
+    )
+
+
+def _dispatch(table, num_reqs, num_tokens, uniform_token_count):
+    """Mirror of the core dispatch over a token-keyed table."""
+    for desc in table.get((num_tokens, 0), []):
+        if (
+            desc.uniform_token_count == uniform_token_count
+            and desc.num_reqs >= num_reqs
+            and desc.num_tokens >= num_tokens
+        ):
+            return desc
+    return None
+
+
+class TestGearLayouts(unittest.TestCase):
+    def test_capture_sizes_are_gears_without_the_plain_decode_row(self):
+        self.assertEqual(admitted.gear_widths([1, 17, 33, 49, 65], 65), (17, 33, 49, 65))
+        self.assertEqual(admitted.gear_widths([1, 17, 33, 49, 65], 33), (17, 33))
+        self.assertEqual(admitted.gear_widths([1], 65), ())
+
+    def test_single_request_captures_one_graph_per_gear(self):
+        layouts = admitted.gear_layouts([1, 17, 33, 49, 65], (17, 33, 49, 65), 1)
+        self.assertEqual(layouts, [(17, 1, 17), (33, 1, 33), (49, 1, 49), (65, 1, 65)])
+
+    def test_gear_must_split_the_size_within_the_request_limit(self):
+        layouts = admitted.gear_layouts([1, 17, 33, 49, 65, 130], (17, 33, 49, 65), 2)
+        self.assertIn((130, 2, 65), layouts)
+        self.assertIn((65, 1, 65), layouts)
+        # 130 rows do not split into 17/33/49-row requests.
+        self.assertFalse(any(n == 2 and w in (17, 33, 49) for _, n, w in layouts))
+        self.assertIn((66, 2, 33), admitted.gear_layouts([66], (33,), 2))
+        self.assertEqual(admitted.gear_layouts([34], (33,), 2), [])
+
+
+class TestServedGears(unittest.TestCase):
+    def test_single_request_serves_every_narrower_gear(self):
+        descs = [_desc(17, 1, 17), _desc(33, 1, 33), _desc(49, 1, 49), _desc(65, 1, 65)]
+        self.assertEqual(admitted.served_gears(descs, 65, 1), (17, 33, 49))
+
+    def test_gear_without_a_full_batch_graph_is_not_served(self):
+        descs = [_desc(17, 1, 17), _desc(130, 2, 65), _desc(130, 1, 65)]
+        self.assertEqual(admitted.served_gears(descs, 65, 2), ())
+        descs.append(_desc(34, 2, 17))
+        self.assertEqual(admitted.served_gears(descs, 65, 2), (17,))
+
+    def test_piecewise_and_full_width_are_ignored(self):
+        self.assertEqual(admitted.served_gears([_desc(17, None, None), _desc(65, 1, 65)], 65, 1), ())
+
+
+class TestTokenKeyedCandidates(unittest.TestCase):
+    def test_every_token_count_lists_the_smallest_graphs_that_hold_it(self):
+        descs = [_desc(17, 1, 17), _desc(33, 1, 33), _desc(65, 1, 65)]
+        table = admitted.token_keyed_candidates(descs, [0])
+        for tokens in range(0, 18):
+            self.assertEqual(table[(tokens, 0)], [descs[0]])
+        for tokens in range(18, 34):
+            self.assertEqual(table[(tokens, 0)], [descs[1]])
+        for tokens in range(34, 66):
+            self.assertEqual(table[(tokens, 0)], [descs[2]])
+        self.assertNotIn((66, 0), table)
+
+    def test_same_token_count_orders_by_request_count(self):
+        descs = [_desc(34, 2, 17), _desc(34, 1, 34)]
+        table = admitted.token_keyed_candidates(descs, [0])
+        self.assertEqual(table[(34, 0)], [descs[1], descs[0]])
+
+    def test_lora_cases_are_kept_apart(self):
+        descs = [_desc(17, 1, 17, 0), _desc(17, 1, 17, 1)]
+        table = admitted.token_keyed_candidates(descs, [0, 1])
+        self.assertEqual(table[(17, 0)], [descs[0]])
+        self.assertEqual(table[(17, 1)], [descs[1]])
+
+
+class TestGearDispatch(unittest.TestCase):
+    def _table(self, sizes, max_num_reqs):
+        gears = admitted.gear_widths(sizes, FULL)
+        descs = [_desc(*layout) for layout in admitted.gear_layouts(sizes, gears, max_num_reqs)]
+        return gears, admitted.token_keyed_candidates(descs, [0])
+
+    def test_narrowed_batch_takes_the_graph_of_its_gear(self):
+        gears, table = self._table([1, 17, 33, 49, 65], 1)
+        for width in gears:
+            self.assertEqual(_dispatch(table, 1, width, width).num_tokens, width)
+
+    def test_nothing_admitted_takes_the_smallest_tree_gear(self):
+        gears, table = self._table([1, 17, 33, 49, 65], 1)
+        width = admitted.gear_for(1, gears)
+        self.assertEqual(width, 17)
+        self.assertEqual(_dispatch(table, 1, width, width).num_tokens, 17)
+
+    def test_batch_without_a_graph_for_its_gear_stays_on_the_full_width(self):
+        sizes = [1, 17, 33, 49, 65, 130]
+        gears, table = self._table(sizes, 2)
+        self.assertEqual(gears, (17, 33, 49, 65))
+        # Two requests at gear 17 would need a 34-row graph, which is not captured.
+        self.assertIsNone(_dispatch(table, 2, 34, 17))
+        self.assertEqual(_dispatch(table, 2, 130, 65).num_tokens, 130)
+        # So the model runner must not narrow such a batch at all.
+        descs = [_desc(*layout) for layout in admitted.gear_layouts(sizes, gears, 2)]
+        self.assertEqual(admitted.served_gears(descs, FULL, 2), ())
 
 
 if __name__ == "__main__":
