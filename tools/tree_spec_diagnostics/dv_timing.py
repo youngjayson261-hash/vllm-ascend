@@ -253,11 +253,66 @@ def _cb_select(r, a, kw):
             pass
 
 
+def _cb_select_before(a, kw):
+    # ``select_full_tree_inputs(self, active, pools)`` drops the warm descriptor
+    # whenever ``active`` differs from the bound layout; count those flips.
+    if _cur is not None:
+        try:
+            if a[1] != getattr(a[0], "_using_full_tree_inputs", None):
+                _cur.extra["n_select_flip"] = _cur.extra.get("n_select_flip", 0) + 1
+        except Exception:
+            pass
+
+
+def _cb_generic_before(a, kw):
+    # State of the builder right before the parent (from-scratch) build runs:
+    # why the cheap refresh was not taken, and which width it was warm for.
+    if _cur is None:
+        return
+    try:
+        b = a[0]
+        tree = kw.get("shared_gdn_tree", a[11] if len(a) > 11 else None)
+        if tree is None:
+            _cur.extra["gen_notree"] = _cur.extra.get("gen_notree", 0) + 1
+            return
+        warm = getattr(b, "_full_tree_metadata", None) is not None
+        sw = getattr(b, "_full_tree_width", None)
+        sreq = getattr(b, "_full_tree_request_id", None)
+        if not warm:
+            reason = "nowarm"
+        elif sw != tree.width:
+            reason = "width"
+        elif sreq != tree.request_id:
+            reason = "req"
+        else:
+            reason = "incomplete"
+        key = "gen_" + reason
+        _cur.extra[key] = _cur.extra.get(key, 0) + 1
+        key = f"genw_{sw}>{tree.width}"
+        _cur.extra[key] = _cur.extra.get(key, 0) + 1
+        _cur.extra["gen_tokens"] = _cur.extra.get("gen_tokens", 0) + int(getattr(a[2], "num_actual_tokens", -1))
+    except Exception:
+        pass
+
+
+def _cb_refresh_group(r, a, kw):
+    if _cur is not None:
+        hit = r is not None
+        _cur.extra["n_refresh_group"] = _cur.extra.get("n_refresh_group", 0) + (1 if hit else 0)
+        if not hit:
+            _cur.extra["n_refresh_group_miss"] = _cur.extra.get("n_refresh_group_miss", 0) + 1
+
+
 # --- wrapping ---------------------------------------------------------------
-def _wrap(fn, name, after=None):
+def _wrap(fn, name, after=None, before=None):
     @functools.wraps(fn)
     def wrapper(*a, **kw):
         sp = _enter(name)
+        if before is not None:
+            try:
+                before(a, kw)
+            except Exception:
+                pass
         try:
             r = fn(*a, **kw)
         finally:
@@ -274,20 +329,20 @@ def _wrap(fn, name, after=None):
     return wrapper
 
 
-def _patch_method(cls, attr, name, after=None, static=False):
+def _patch_method(cls, attr, name, after=None, static=False, before=None):
     fn = getattr(cls, attr, None)
     if fn is None or getattr(fn, "_dv_timing_name", None) is not None:
         return False
-    wrapped = _wrap(fn, name, after=after)
+    wrapped = _wrap(fn, name, after=after, before=before)
     setattr(cls, attr, staticmethod(wrapped) if static else wrapped)
     return True
 
 
-def _patch_module_attr(mod, attr, name, after=None):
+def _patch_module_attr(mod, attr, name, after=None, before=None):
     fn = getattr(mod, attr, None)
     if fn is None or getattr(fn, "_dv_timing_name", None) is not None:
         return False
-    setattr(mod, attr, _wrap(fn, name, after=after))
+    setattr(mod, attr, _wrap(fn, name, after=after, before=before))
     return True
 
 
@@ -407,11 +462,18 @@ def _cb_page_batch(r, a, kw):
 
 def _p_gdn_builder(m):
     _patch_method(m.AscendGDNHostMetadataBuilder, "build", "gdn_build")
-    _patch_method(m.AscendGDNHostMetadataBuilder, "try_refresh_tree_group", "gdn_refresh")
-    _patch_method(m.AscendGDNHostMetadataBuilder, "select_full_tree_inputs", "gdn_select_inputs")
+    _patch_method(m.AscendGDNHostMetadataBuilder, "try_refresh_tree_group", "gdn_refresh", after=_cb_refresh_group)
+    _patch_method(m.AscendGDNHostMetadataBuilder, "select_full_tree_inputs", "gdn_select_inputs", before=_cb_select_before)
     # Fine-grained tree-row metadata: the parent build is the generic
     # from-scratch path; the refresh path rewrites the cached descriptor.
-    _patch_method(m.AscendGDNAttentionMetadataBuilder, "build", "gdn_build_generic", after=_cb_generic)
+    # The before hook records why the generic path was entered.
+    _patch_method(
+        m.AscendGDNAttentionMetadataBuilder,
+        "build",
+        "gdn_build_generic",
+        after=_cb_generic,
+        before=_cb_generic_before,
+    )
     _patch_method(
         m.AscendGDNHostMetadataBuilder,
         "_refresh_full_tree_metadata",
