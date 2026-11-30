@@ -1,0 +1,1063 @@
+{
+  "schema": "echo-validation-evidence-index-v1",
+  "recorded_utc": "2026-11-10T00:35:32.582302+00:00",
+  "scope": "Scorer-own full83 metrics-ON correctness and logical OFF/ON independent validation; Base formal preparation separately reviewed; performance results remain pending; production unchanged.",
+  "base_a5": {
+    "scope": "Base full vocabulary, eager, pinned a0 source only",
+    "passed": true,
+    "P14": true,
+    "P15": true,
+    "P16": true,
+    "report": {
+      "workspace_relative_path": "results/echo-all-p-20261109/cpu-ci/acceptance-a5-v3-20261109/comparison-v3.json",
+      "bytes": 212413,
+      "sha256": "1ba70fe8dfbb976c527b6db43e3a2bfcbfc1c178a9adddd60b625fd29a413abb"
+    },
+    "raw_archive_sha256": "c90be2524da86fa367e4a8313561f79c932e6c290fc09149ce1a90559fe2faa9",
+    "verified_raw_files": 3212,
+    "verified_raw_bytes": 1543066325,
+    "issues": [],
+    "source_changed": [],
+    "raw_changed": [],
+    "proof_changed": [],
+    "grants_Scorer": false,
+    "grants_P17": false,
+    "grants_P18": false
+  },
+  "candidate_r5": {
+    "source_snapshot": "bcfb69c2cfaf9eab6a45226b674e3e9669edee5b",
+    "source_tree": "cdc4e1e437f702417b03f2c5b8cc55d909e9fead",
+    "source_files": 4728,
+    "source_manifest_sha256": "69f6200fcdf899a775977d26440abae7bde5741b7aa7e7d24b2253cea747d28b",
+    "isolated_runtime_candidate": true,
+    "exact_nine_runtime_files_included_in_this_commit": false
+  },
+  "base_r5_off": {
+    "attempt": "p17-off-r5-v3",
+    "scope": "Same-source Base full-vocabulary off12 only",
+    "modes": 12,
+    "cases": 83,
+    "passed": true,
+    "P14": true,
+    "P15": true,
+    "P16": true,
+    "report": {
+      "workspace_relative_path": "results/echo-all-p-20261109/cpu-ci/p17-r5-off-comparison-v1/comparison-v3.json",
+      "bytes": 212825,
+      "sha256": "3cbd2d2d87879e94c3bf2fb5a1857e761a293ffacf5a77a0cce1bdbe85e6f099"
+    },
+    "CPU_replay_status": {
+      "workspace_relative_path": "results/echo-all-p-20261109/cpu-ci/p17-r5-off-comparison-v1/status.json",
+      "bytes": 1436,
+      "sha256": "6ecab0a6f06ee511971c4ee48beb244b86d38bfcb31d556067edb0f29687f8df"
+    },
+    "raw_archive_sha256": "31a5bc5e54a0af999a2e8ae09fa91cf55773966eef75b9040a5c08f3d70814f4",
+    "verified_raw_files": 3398,
+    "issues": [],
+    "source_changed": [],
+    "raw_changed": [],
+    "proof_changed": [],
+    "grants_Scorer": false,
+    "grants_P17": false,
+    "grants_P18": false
+  },
+  "scorer_run2": {
+    "attempt": "scorer-calibration-r5-run2",
+    "scope": "Scorer probability calibration only",
+    "passed": true,
+    "issues": [],
+    "report": {
+      "workspace_relative_path": "results/echo-all-p-20261109/cpu-ci/scorer-raw-replay-r5-run2-v1-recovered/20261109T134913242715Z/comparison.json",
+      "bytes": 1294,
+      "sha256": "89aa917cf51bae4a6bafafca9a20f98153f02a5553026380af9d56a1b46f1789"
+    },
+    "CPU_replay_status": {
+      "workspace_relative_path": "results/echo-all-p-20261109/cpu-ci/scorer-raw-replay-r5-run2-v1-recovered/20261109T134913242715Z/status.json",
+      "bytes": 2539,
+      "sha256": "483295965e891b6fa54bfc77e3b051c705e7738608433992e15ccb81298e7849"
+    },
+    "source_changed": [],
+    "raw_changed": [],
+    "loaded_contract": {
+      "schema": "echo-scorer-loaded-before-input-v1",
+      "exact_type": "vllm_ascend.worker.v2.spec_decode.tree.scoring.DominoScorer",
+      "prefix_len": 1,
+      "candidate_size_configured": 64,
+      "candidate_size_effective": 64,
+      "full_vocab_size": 151936,
+      "correction_dtype": "torch.bfloat16",
+      "keep_origin_chain": false,
+      "before_first_input": true,
+      "provenance": "native runner.speculator.tree_builder.scorer host descriptors"
+    },
+    "evidence": {
+      "consumed_publications": 3,
+      "closed_positive_v_rounds": 3,
+      "consecutive_rounds": true,
+      "naturally_shortened_consumers": 2,
+      "full_vocab_proofs": 4,
+      "full_vocab_bytes": 19447808,
+      "native_publications": 4,
+      "prefix_full_vocab_proofs": 4,
+      "suffix_all_c_proofs": 60,
+      "handler_transport": {
+        "event_counts": {
+          "worker_state_remove": 1,
+          "worker_state_add": 1,
+          "handler_set": 4,
+          "handler_seal": 4,
+          "handler_get": 4
+        },
+        "delivered_publications": 4,
+        "handler_source_hashes": [
+          "080eab2ae95a9b1d06e2a67325d6596da9bc6bee2d63e64ac0500361f4f3aaa6"
+        ],
+        "inflight_lifetime_claim": false
+      },
+      "trial_threshold": 0.5,
+      "threshold_selected_for_formal": false
+    },
+    "pre_run_oracle_freeze_sha256": "8c83af934ba7a5369e17f63717ea1a7fed564f0d761fd1528c6e7e333bef2709",
+    "plan_sha256": "d9e67c740de4390d291dda1e67555fcb1a2bd94e0c9019cbcc1f290d159744c0",
+    "raw_archive_sha256": "8f60f0f9667c36c4f0c959bc7a1232e7fc026b8380ffb8beb398b607932e30a0",
+    "verified_raw_files": 4876,
+    "P14": false,
+    "P15": false,
+    "P16": false,
+    "P17": false,
+    "P18": false,
+    "formal_threshold_selected": false,
+    "limitations": [
+      "No formal acceptance, AR parity, graph or performance claim",
+      "No independent neural GRU/MLP/einsum kernel or full-weight-content proof",
+      "No preemption/reorder/EOS-position model coverage granted by calibration"
+    ],
+    "prior_run1_failure_preserved": true,
+    "CPU_archive_download_first_attempt_failed": true,
+    "exact_original_archive_recovered": true
+  },
+  "pending": [
+    "Complete Base formal collection and independently review its results before any performance conclusion.",
+    "Complete Scorer-own P18 diagnostics, reviewed formal admission, five timing repetitions per arm and final evidence; no speedup claim.",
+    "Overall P17/P18 closure requires the remaining source-specific experiment and final delivery reviews."
+  ],
+  "CI_policy": "Unrelated inherited CI cleanup must not be mixed back into ECHO.",
+  "full_repository_CI_passed": false,
+  "base_r5_on": {
+    "attempt": "p17-on-r5-v2",
+    "scope": "Same-source Base full-vocabulary on12 only",
+    "modes": 12,
+    "cases": 83,
+    "passed": true,
+    "P14": true,
+    "P15": true,
+    "P16": true,
+    "issues": [],
+    "report": {
+      "workspace_relative_path": "results/echo-all-p-20261109/cpu-ci/p17-r5-on-comparison-v1/comparison-v3.json",
+      "bytes": 212825,
+      "sha256": "c42ffedafdeb2eb6267fcb8b937e50d372b2ad0391922d1c0a0af0474436381e"
+    },
+    "CPU_replay_status": {
+      "workspace_relative_path": "results/echo-all-p-20261109/cpu-ci/p17-r5-on-comparison-v1/status.json",
+      "bytes": 1431,
+      "sha256": "e356edc6119be61b373bcd313cf61cb1cc5a22cc8f5ad21a8f13022ae5df059d"
+    },
+    "raw_archive_sha256": "c10ad366cc12defdcb2480dfeb5dcfc7348b6582d70149d4d8589aefbd8989ac",
+    "verified_raw_files": 3398,
+    "source_changed": [],
+    "raw_changed": [],
+    "proof_changed": [],
+    "grants_Scorer": false,
+    "grants_P17": false,
+    "grants_P18": false
+  },
+  "base_logical_pair": {
+    "scope": "Logical metrics and paired native semantics only",
+    "passed": true,
+    "logical_metrics_passed": true,
+    "report": {
+      "workspace_relative_path": "results/echo-all-p-20261109/p17-pair-analysis-v1/matched-result-v1.json",
+      "bytes": 17462,
+      "sha256": "5b50a99a447ebba9a6077041795490c3be04eef42a18dce5480f0ab8b08a0fe8"
+    },
+    "comparator": {
+      "workspace_relative_path": "results/echo-all-p-20261109/p17-pair-analysis-v1/compare_pair.py",
+      "bytes": 14988,
+      "sha256": "37af291f1f02a7111ca1c7bd53060c4ae7ce161d076db7468facea8022d071dd"
+    },
+    "cases_per_run": 83,
+    "modes": 12,
+    "P17_complete": false,
+    "P18_ready": false,
+    "requires_native_model_equivalence": true,
+    "independent_review": {
+      "workspace_relative_path": "results/echo-all-p-20261109/paired-and-tiny-independent-review-v1.json",
+      "bytes": 1291,
+      "sha256": "0f6db0c7305f7719f8016c776ea8273720d39129c6fe932d0eb4348c594c8f30"
+    }
+  },
+  "native_tiny_copy_controls_v5": {
+    "scope": "tiny_copy_channel_controls_only",
+    "passed": true,
+    "report": {
+      "workspace_relative_path": "results/echo-all-p-20261109/p17-native-direct-controls-v5/actual-replay-v1.json",
+      "bytes": 3918,
+      "sha256": "01033125e15232f538bca4ef6059cb72139c3baf0b3b8fc6ccf38fe7b41be523"
+    },
+    "CPU_replay_tests": {
+      "workspace_relative_path": "results/echo-all-p-20261109/p17-native-direct-controls-v5/replay-checks-v1/result.json",
+      "bytes": 135,
+      "sha256": "361ab9e62dc1ce7e6e7a56728931c15dd5cfd4db22700bfaa7ee091aeefd2deb"
+    },
+    "blocking_d2h": {
+      "count": 1,
+      "bytes": 16384
+    },
+    "async_d2h": {
+      "count": 1,
+      "bytes": 16384
+    },
+    "zero_copy": {
+      "count": 0,
+      "bytes": 0
+    },
+    "raw_archive_sha256": "279d52a171cfe730ace1cc48d857b5d6cd0053c3123519c9e050df63c419abd8",
+    "verified_raw_files": 127,
+    "full_model_zero_supported": false,
+    "P17_complete": false,
+    "P18_ready": false,
+    "independent_review": {
+      "workspace_relative_path": "results/echo-all-p-20261109/paired-and-tiny-independent-review-v1.json",
+      "bytes": 1291,
+      "sha256": "0f6db0c7305f7719f8016c776ea8273720d39129c6fe932d0eb4348c594c8f30"
+    }
+  },
+  "scorer_formal_harness": {
+    "scope": "Prospective formal harness and independent CPU fixtures only",
+    "CPU_tests": 257,
+    "CPU_skipped": 0,
+    "CPU_status": {
+      "workspace_relative_path": "results/echo-all-p-20261109/cpu-ci/scorer-formal-full-cpu-v2/status.json",
+      "bytes": 1023,
+      "sha256": "5aef28351f955110460747f0b9e4ef6d97ad53bfb1660d0c28a51846acad35ec"
+    },
+    "actual_staged_CPU_tests": 99,
+    "actual_staged_CPU_skipped": 0,
+    "staged_CPU_receipt": {
+      "workspace_relative_path": "results/echo-all-p-20261109/scorer-formal-capture-v1/root-cpu-01.json",
+      "bytes": 18618,
+      "sha256": "9fadf7800f5d0a7ec004bb2a5b4eb38653faf69f7ca38d94eb517d083d97603e"
+    },
+    "independent_review": {
+      "workspace_relative_path": "results/echo-all-p-20261109/scorer-formal-capture-v1/independent-review.json",
+      "bytes": 1434,
+      "sha256": "a82956f19c33baab2a50dc7356c5de8d7b3810d23e1564c18e54d4cee386d56b"
+    },
+    "oracle_freeze": {
+      "workspace_relative_path": "results/echo-all-p-20261109/scorer-formal-oracle-v1/freeze.json",
+      "bytes": 30306,
+      "sha256": "8848fc26566eb8e59b9de51b0e070984a1873e6e781354946d049e96119f45e7"
+    },
+    "formal_model_acceptance_pending": false,
+    "P14": false,
+    "P15": false,
+    "P16": false,
+    "P17": false,
+    "P18": false,
+    "historical_pre_run_preparation": true,
+    "completed_formal_result": "scorer_r5_formal_run2_passed"
+  },
+  "scorer_r5_formal_run1_failed": {
+    "P14": false,
+    "P15": false,
+    "P16": false,
+    "P17": false,
+    "P18": false,
+    "passed": false,
+    "modes": 12,
+    "generate_cases": 83,
+    "issues": [
+      "dynamic/persistent_packet_lifetime: ValueError: metadata trace lacks a single-process ordered witness",
+      "conservative/persistent_packet_lifetime: ValueError: metadata trace lacks a single-process ordered witness",
+      "root_only_budget/persistent_packet_lifetime: ValueError: metadata trace lacks a single-process ordered witness",
+      "preempt_dynamic/persistent_packet_lifetime: ValueError: metadata trace lacks a single-process ordered witness",
+      "controlled_eos17_tree/persistent_packet_lifetime: ValueError: metadata trace lacks a single-process ordered witness",
+      "controlled_eos18_tree/persistent_packet_lifetime: ValueError: metadata trace lacks a single-process ordered witness",
+      "P15/B03: missing actual persistent-packet owner/view and completed-copy-before-rewrite proof"
+    ],
+    "mathematical_failure_established": false,
+    "comparison": {
+      "workspace_relative_path": "results/echo-all-p-20261109/cpu-ci/scorer-formal-r5-run1-comparison-v2-single-thread/comparison-v3.json",
+      "bytes": 223160,
+      "sha256": "74a01c25ecce596fb1b898c4ede5c3db287f75b6dee325442e815ee08babbfbb"
+    },
+    "strict_CPU_status": {
+      "workspace_relative_path": "results/echo-all-p-20261109/cpu-ci/scorer-formal-r5-run1-comparison-v2-single-thread/status.json",
+      "bytes": 2446,
+      "sha256": "ad663350415abae3f59e341845427dcd841619a603aa8c846c9fc3ab21968df4"
+    },
+    "prior_CPU_timeout": {
+      "workspace_relative_path": "results/echo-all-p-20261109/cpu-ci/scorer-formal-r5-run1-comparison-v1/replay.result.json",
+      "bytes": 1126,
+      "sha256": "e46871caad1a678c9598e7b8a4e568a3309641d76d90579b2beb21e1d50d49f7"
+    },
+    "actual_ordering_failure_audit": {
+      "workspace_relative_path": "results/echo-all-p-20261109/scorer-formal-run1-trace-order-failure-audit-v1.json",
+      "bytes": 5953,
+      "sha256": "aa1bce28233388c2e10a722f5cb4c8c8c7f987d149c56e8dd942f8a01c091bf6"
+    },
+    "collection_manifest": {
+      "workspace_relative_path": "results/echo-all-p-20261109/recovered/scorer-formal-r5-run1/collection-manifest.json",
+      "bytes": 640752,
+      "sha256": "ac53c642d2706cc4120e7948762736df1a9a3c6ed945c4c037241ae4f67558b2"
+    },
+    "pre_run_oracle": {
+      "workspace_relative_path": "results/echo-all-p-20261109/scorer-formal-oracle-v1/freeze.json",
+      "bytes": 30306,
+      "sha256": "8848fc26566eb8e59b9de51b0e070984a1873e6e781354946d049e96119f45e7"
+    },
+    "source_changed": [],
+    "raw_changed": [],
+    "proof_changed": [],
+    "failure": "separate identical observer modules split per-process order and last_get registries"
+  },
+  "scorer_shared_order_repair_v2": {
+    "P14": false,
+    "P15": false,
+    "P16": false,
+    "P17": false,
+    "P18": false,
+    "scope": "diagnostic capture preparation only",
+    "changed_functions": [
+      "scorer_capture._load_trace"
+    ],
+    "production_code_changes": 0,
+    "oracle_changes": 0,
+    "host_tests": 9,
+    "host_skips": 0,
+    "staged_CPU_tests": 108,
+    "staged_CPU_skips": 0,
+    "preparation": {
+      "workspace_relative_path": "results/echo-all-p-20261109/scorer-trace-order-repair-v2/repair-checks.json",
+      "bytes": 8894,
+      "sha256": "a5fa07efea67f3fbad2c45eda54cc937cb62628d4316ae0d83bfc87bca45ee27"
+    },
+    "ready": {
+      "workspace_relative_path": "results/echo-all-p-20261109/scorer-formal-capture-v2/transport-ready.json",
+      "bytes": 12348,
+      "sha256": "db851c81e119f2da5bb0ec8f9127fa753bc161ed8e340eee994e15e3855409ca"
+    },
+    "independent_review": {
+      "workspace_relative_path": "results/echo-all-p-20261109/scorer-formal-capture-v2/independent-review.json",
+      "bytes": 1497,
+      "sha256": "a2c9dbf35228d906c9ac55487385c4419f3e0cf26b1d53a2618318175fe31954"
+    },
+    "actual_staged_CPU": {
+      "workspace_relative_path": "results/echo-all-p-20261109/scorer-formal-capture-v2/root-cpu-01.json",
+      "bytes": 19916,
+      "sha256": "5cbe6b5fd83fadc92116ad45f35640b83bb25c483f2854d86eaa69bcb09515b1"
+    },
+    "actual_launch": {
+      "workspace_relative_path": "results/echo-all-p-20261109/scorer-formal-capture-v2/root-run-01.json",
+      "bytes": 536,
+      "sha256": "3980e17c00d30e4875e27734c3f0f6d825f4ac88f3868fd1006cd7c530f35abe"
+    },
+    "replacement_run": "scorer-formal-r5-run2",
+    "replacement_formal_acceptance_pending": false,
+    "historical_pre_run_preparation": true,
+    "completed_formal_result": "scorer_r5_formal_run2_passed"
+  },
+  "p17_model_native_schema_run3": {
+    "P14": false,
+    "P15": false,
+    "P16": false,
+    "P17": false,
+    "P18": false,
+    "scope": "single Base confidence0.5 canonical34/128 schema diagnostic",
+    "raw_files": 4037,
+    "raw_bytes": 499245393,
+    "archive_sha256": "c2fed929a6a0307dded3a080603990e1fc870e93738ffd840d9b452b2d6c655e",
+    "actual_single_save_state_verified": true,
+    "trace_completeness_verified": false,
+    "D2H_count": null,
+    "synchronization_count": null,
+    "NPU_work_count": null,
+    "save_check": {
+      "workspace_relative_path": "results/echo-all-p-20261109/p17-model-run3-native-save-check-v1.json",
+      "bytes": 1560,
+      "sha256": "e1083bb4dc2918b5b0a4da8a9be94ee349a6c18a039fd473e2b08d0610945210"
+    },
+    "terminal": {
+      "workspace_relative_path": "results/echo-all-p-20261109/p17-model-schema-capture-v4/root-status-04.json",
+      "bytes": 52380,
+      "sha256": "4168b65ff20e1aba18adb41bf8bc4332bf6731d16f1d761cfb857e5e50879240"
+    },
+    "collection_manifest": {
+      "workspace_relative_path": "results/echo-all-p-20261109/recovered/p17-model-schema-r5-run3/collection-manifest.json",
+      "bytes": 930010,
+      "sha256": "c6bf3d1a3979940feae4da34a83a9c1d7f2f2d59bca8b30f26717479cab1e0c1"
+    },
+    "database_inventory": {
+      "workspace_relative_path": "results/echo-all-p-20261109/p17-native-model-db-inventory-v2.json",
+      "bytes": 16990,
+      "sha256": "c289b541ba6d994e0f13e39ae3ec9e6a4c4df7e7300d98b2f9cb3af7a6613d29"
+    },
+    "export_log_audit": {
+      "workspace_relative_path": "results/echo-all-p-20261109/p17-run3-export-log-audit-v1.json",
+      "bytes": 429629,
+      "sha256": "a4addd984a0606d1a1c55da068f535555ba7e97b7c7264aa1e9f5e08d44eb203"
+    },
+    "remaining": [
+      "source-bound native attribution and event completeness",
+      "actual observer off/on equivalence",
+      "P18 performance"
+    ]
+  },
+  "scorer_r5_formal_run2_passed": {
+    "scope": "Scorer log-probability source only, pinned r5 eager protocol",
+    "model_attempt": "scorer-formal-r5-run2",
+    "modes": 12,
+    "generate_cases": 83,
+    "passed": true,
+    "P14": true,
+    "P15": true,
+    "P16": true,
+    "P17": false,
+    "P18": false,
+    "model_driver_exit": 0,
+    "model_supervisor_exit": 0,
+    "model_elapsed_seconds": 2606.884096622467,
+    "CPU_exit": 0,
+    "CPU_elapsed_seconds": 1740.2049252986908,
+    "CPU_timed_out": false,
+    "cleanup_complete": true,
+    "remaining_live_members": [],
+    "issues": [],
+    "source_changed": [],
+    "raw_changed": [],
+    "proof_changed": [],
+    "raw_files": 3421,
+    "raw_bytes": 7361963004,
+    "archive_bytes": 3808197303,
+    "archive_sha256": "7904abc7bed910ddfa712f21371091f445f3bc2b72da1cf4b7389fee2d5ace8e",
+    "comparison": {
+      "workspace_relative_path": "results/echo-all-p-20261109/cpu-ci/scorer-formal-r5-run2-comparison-v1-single-thread-7200/comparison-v3.json",
+      "bytes": 226706,
+      "sha256": "32b13ce1d8c59ad51048d4339fccfd2804ae81be96455335c770e26b675413d1"
+    },
+    "CPU_status": {
+      "workspace_relative_path": "results/echo-all-p-20261109/cpu-ci/scorer-formal-r5-run2-comparison-v1-single-thread-7200/status.json",
+      "bytes": 1643,
+      "sha256": "5f6aec7698707dda27fc8876f94e55e57185f136d1bff71a58615d7d7e4043b5"
+    },
+    "acceptance_record": {
+      "workspace_relative_path": "results/echo-all-p-20261109/scorer-formal-run2-acceptance-v1.json",
+      "bytes": 1264,
+      "sha256": "a285caca5f40db1bbc3acb26e5384b1afe6c3827d13e163acccf006cd47dbd54"
+    },
+    "collection_manifest": {
+      "workspace_relative_path": "results/echo-all-p-20261109/recovered/scorer-formal-r5-run2/collection-manifest.json",
+      "bytes": 640928,
+      "sha256": "8a2e2fc86fe03715234476c9a64eeb5dfb33dfcdba54e20178cd6dc21e3a3a00"
+    },
+    "model_terminal": {
+      "workspace_relative_path": "results/echo-all-p-20261109/scorer-formal-capture-v2/root-status-10.json",
+      "bytes": 103675,
+      "sha256": "6f77184a218a1c23fa55a884caa68ba37adccfcd9ab0f49056f6718e1ad9773f"
+    },
+    "CPU_collection_receipt": {
+      "workspace_relative_path": "results/echo-all-p-20261109/receipts/20261109T182858007793Z-scorer-formal-r5-run2-comparison-single-thread-collect.json",
+      "bytes": 1765233,
+      "sha256": "f784106a6dd5c673d750489b4eef84e21b7b861a09a61030df088bb7452afeec"
+    },
+    "pre_run_oracle": {
+      "workspace_relative_path": "results/echo-all-p-20261109/scorer-formal-oracle-v1/freeze.json",
+      "bytes": 30306,
+      "sha256": "8848fc26566eb8e59b9de51b0e070984a1873e6e781354946d049e96119f45e7"
+    },
+    "no_Base_result_borrowed": true,
+    "run1_failure_retained": true,
+    "independent_result_review_pending": false,
+    "independent_result_review": {
+      "workspace_relative_path": "results/echo-all-p-20261109/scorer-formal-run2-independent-result-review-v1.json",
+      "bytes": 1301,
+      "sha256": "a7bfcc4d272f7068bab56049800d6862687364bd46903bb06e15afca2163ccf4"
+    }
+  },
+  "source_specific_formal_thresholds": {
+    "Base_shortening": 0.1,
+    "Base_conservative": 0.01,
+    "Scorer_shortening": 0.5,
+    "Scorer_conservative": 0.05,
+    "Base_experiment": {
+      "workspace_relative_path": "results/echo-all-p-20261109/recovered/p17-r5-off-v3/experiment.json",
+      "bytes": 11377,
+      "sha256": "adaec019315735045fe78450ada1c2f3f9aa09c2cc35b00f83df1a832a4c5214"
+    },
+    "Scorer_experiment": {
+      "workspace_relative_path": "results/echo-all-p-20261109/recovered/scorer-formal-r5-run2/experiment.json",
+      "bytes": 12519,
+      "sha256": "dcdd683fe4e751a9c784985845516c5780b5edc2ee1a5ea00b2d02e03d580c98"
+    },
+    "scope": "values used in separate successful formal suites, not a universal production recommendation"
+  },
+  "p17_default_native_pair_failed": {
+    "scope": "Base default fixed canonical34/128 observed native operations only",
+    "off_exit": 0,
+    "on_exit": 0,
+    "passed": false,
+    "P17": false,
+    "P18": false,
+    "strict_original_failure_retained": true,
+    "StreamSyncTaskFinish_off": 24,
+    "StreamSyncTaskFinish_on": 23,
+    "raw_copy_compute_other_sync_counts_equal": true,
+    "source_attribution_pending": false,
+    "comparison": {
+      "workspace_relative_path": "results/echo-all-p-20261109/p17-native-model-pairs-v1/default-pair-comparison-v1.json",
+      "bytes": 882617,
+      "sha256": "b16539e7ed6669402e9d52dd80ecd51b32f1aba13021e0934f67c7854afeff6b"
+    },
+    "difference": {
+      "workspace_relative_path": "results/echo-all-p-20261109/p17-native-model-pairs-v1/default-pair-native-difference-v1.json",
+      "bytes": 615,
+      "sha256": "814527ea1f7b7cf7cdfaf2405f454bbcbf224ac7d239e838602b83fd8d66ecbf"
+    },
+    "point_attribution": {
+      "workspace_relative_path": "results/echo-all-p-20261109/p17-sync-point-attribution-v1/actual-point-attribution-v1.json",
+      "bytes": 133910,
+      "sha256": "ace52cfa648790155f4ca9664bce2ced8049e90798ccefed4afe3fa5ddc5407d"
+    },
+    "remaining": [
+      "Scorer source-specific native equivalence",
+      "exact P18 provider/plan admission",
+      "P18 diagnostic and formal performance suites"
+    ]
+  },
+  "prior_production_code_commit": "a0f8a105f18136d4db5712d793e1e4cb41f54230",
+  "prior_production_code_tree": "ba689af9ee1746884c2d98797dc3a4bb95f618c3",
+  "runtime_delivery": {
+    "included_in_this_commit": false,
+    "base_commit": "38c5bfdc47adf5d4fbd0d30b33814da8a3e5597c",
+    "tested_snapshot": "bcfb69c2cfaf9eab6a45226b674e3e9669edee5b",
+    "tested_source_manifest_sha256": "69f6200fcdf899a775977d26440abae7bde5741b7aa7e7d24b2253cea747d28b",
+    "files": [
+      {
+        "path": "vllm_ascend/worker/v2/model_runner.py",
+        "bytes": 90403,
+        "sha256": "5025edc20be863280cd7dbc3a4341ca6f4c8d0483ca2395a5b68728df627a964"
+      },
+      {
+        "path": "vllm_ascend/worker/v2/spec_decode/tree/budget_metrics.py",
+        "bytes": 10324,
+        "sha256": "8085c4b996aa1cebfdf2f443d764a8bb05a71698a0a549de6a551659e96bfd04"
+      },
+      {
+        "path": "vllm_ascend/worker/v2/spec_decode/tree/budget_output.py",
+        "bytes": 771,
+        "sha256": "16c9232e3bcfed30f93dee941e90bffc3fdd1f6043f034a69706a1e2df445f8a"
+      },
+      {
+        "path": "vllm_ascend/worker/v2/spec_decode/tree/budget_policy.py",
+        "bytes": 15942,
+        "sha256": "8506cbadfe27266d00797ad4a002ba5aba6b1b70217095c40d526b0bdef12161"
+      },
+      {
+        "path": "vllm_ascend/worker/v2/spec_decode/tree/draft_tokens.py",
+        "bytes": 6075,
+        "sha256": "080eab2ae95a9b1d06e2a67325d6596da9bc6bee2d63e64ac0500361f4f3aaa6"
+      },
+      {
+        "path": "vllm_ascend/worker/v2/spec_decode/tree/speculator.py",
+        "bytes": 47472,
+        "sha256": "551f37cf222b418ed4b4472f0cf5cf57231fca0c78f205d2f4c5566bb3ee51b1"
+      },
+      {
+        "path": "tests/ut/spec_decode/test_tree_budget_counts.py",
+        "bytes": 2680,
+        "sha256": "8bd3b5396c475e21035732ee95607f80258b1e8166d12ade5ee2c0e1e79fa5c1"
+      },
+      {
+        "path": "tests/ut/spec_decode/test_tree_budget_metrics.py",
+        "bytes": 27968,
+        "sha256": "942061a73667a88489037ee51a3fafdbbcaf8c52d8b6105d6bf79063937336ff"
+      },
+      {
+        "path": "tests/ut/worker/a2/test_tree_echo_scheduler_preemption.py",
+        "bytes": 13877,
+        "sha256": "0307f02839e03f3365437aa7b77ea5873c7ce34997a2c7dbf4b7de3a92fefb04"
+      }
+    ],
+    "source_manifest": {
+      "workspace_relative_path": "results/echo-all-p-20261109/cpu-ci/coherent-p17-r5-v1/source-manifest.json",
+      "bytes": 872498,
+      "sha256": "69f6200fcdf899a775977d26440abae7bde5741b7aa7e7d24b2253cea747d28b"
+    },
+    "independent_delivery_review": {
+      "workspace_relative_path": "results/echo-all-p-20261109/p17-feature-delivery-v1/independent-nine-file-review-v1.json",
+      "bytes": 4427,
+      "sha256": "601d4aed0145595e4ca02c06d4ba68dd720cc355c5ed67de729453d101eae1cc"
+    },
+    "original_CPU_and_CI_source_binding": {
+      "workspace_relative_path": "results/echo-all-p-20261109/p17-ci-feature-only-r5-v1/actual-r5-ci-review-v1/scope-and-transfer-review.json",
+      "bytes": 2959,
+      "sha256": "39031b6f3960d4c084c411b24152aabac9ace58e597c501896ed2c4e72bc1321"
+    },
+    "CPU_passed": 225,
+    "CPU_NPU_skipped": 9,
+    "component_CPU_passed": 54,
+    "component_native_passed": 58,
+    "new_CI_failure_signatures": [],
+    "full_CI_passed": false,
+    "unrelated_CI_cleanup_included": false,
+    "public_API_or_configuration_added": false,
+    "P17_overall": false,
+    "P18": false,
+    "delivered_commit": "48071690bf9ee3c99a62c787a784dcd2d2ad9bbd"
+  },
+  "Base_five_arm_finite_native_evidence": {
+    "scope": "finite exact-protocol off/on operation equivalence and host-ledger arithmetic only; no performance or universal trace claim",
+    "score_source": "base_full_vocab",
+    "report": {
+      "workspace_relative_path": "results/echo-all-p-20261109/p17-source-native-aggregate-v1/base-result-v4.json",
+      "bytes": 28877,
+      "sha256": "ba2d8e700ef6bcf04924773bc5eeba512a8384f21c0b57872c59371519f23939"
+    },
+    "independent_review": {
+      "workspace_relative_path": "results/echo-all-p-20261109/p17-source-native-aggregate-v1/base-independent-review-v1.json",
+      "bytes": 1418,
+      "sha256": "7c0c581fc71236d2b3ed46f87e75ec727ea9878dd50a8eec324d65d50ef1d4f8"
+    },
+    "source_conditional_provider": {
+      "workspace_relative_path": "results/echo-all-p-20261109/p17-conditional-point-provider-v1/conditional_points.py",
+      "bytes": 5951,
+      "sha256": "922608d4df003388bb3b9f77308ec4e71b655b466a86fa58dd40f6462e6f677b"
+    },
+    "source_conditional_review": {
+      "workspace_relative_path": "results/echo-all-p-20261109/p17-conditional-point-provider-v1/independent-review.json",
+      "bytes": 1531,
+      "sha256": "f42b30533204b2cabd3eaf8953804aba8347db7281bc8962dd4eede139c1aa77"
+    },
+    "pairs": 5,
+    "captures": 10,
+    "production_files": 811,
+    "finite_checks_passed": true,
+    "strict_all_records_equal": [
+      false,
+      false,
+      false,
+      true,
+      true
+    ],
+    "retained_conditional_completion_point_differences": true,
+    "shortening_matched_S_A_V_accepted": [
+      432,
+      408,
+      408,
+      123
+    ],
+    "actual_consumed_shrink_rounds": 3,
+    "canonical_outputs_all_equal": true,
+    "global_trace_completeness_verified": false,
+    "global_buffer_ownership_verified": false,
+    "P17_overall": false,
+    "P18": false,
+    "finite_P18_provider_and_plan_review_required": true
+  },
+  "Scorer_native_collection": {
+    "source": "scorer_logprob",
+    "snapshot": {
+      "workspace_relative_path": "results/echo-all-p-20261109/p17-feature-delivery-v1/scorer-native-delivery-snapshot-v1.json",
+      "bytes": 1186,
+      "sha256": "2591e6f41ce9914e88980079232f15cf32442f6f5bda341022e483374e2bd43b"
+    },
+    "scope": "Historical in-progress snapshot retained; superseded by the finite result below.",
+    "P17": false,
+    "P18": false
+  },
+  "P18_preparation": {
+    "component_reader_freeze": {
+      "workspace_relative_path": "results/echo-all-p-20261109/p18-native-component-provider-v3/source-freeze-v3.json",
+      "bytes": 1309,
+      "sha256": "8714b0d2142cdbe24f27b69d36c1af3b08ab5ff2dcd3e15dae0d0200aa2c8d50",
+      "scope": "Original reviewed reader; first actual AR analysis failed and is preserved."
+    },
+    "component_reader_review": {
+      "workspace_relative_path": "results/echo-all-p-20261109/p18-native-component-provider-v3/independent-review-v3.json",
+      "bytes": 585,
+      "sha256": "d86e5006d60fad388971befe9103c380b7d67eb5b1c152a8b6876afefa245d03"
+    },
+    "assets_runtime_inventory": {
+      "workspace_relative_path": "results/echo-all-p-20261109/p18-assets-runtime-bindings-v1/bindings.json",
+      "bytes": 4618747,
+      "sha256": "a67d108ce5cd33fc19acaa13a17a56537a8d4f064cbd654063541f869cb96c7a"
+    },
+    "selected_files": 6439,
+    "actual_performance_samples": 0,
+    "launch_allowed": false,
+    "P18": false,
+    "original_sequence_error_snapshot": {
+      "workspace_relative_path": "results/echo-all-p-20261109/scorer-native-doc-delivery-v1/original-base-sequence-status.json",
+      "bytes": 346,
+      "sha256": "4f7dfa3f8177b5a7e0a5f2371c23cf13619f8fd03fab31df0a82a7b0097b5361"
+    },
+    "original_AR_collection": {
+      "workspace_relative_path": "results/echo-all-p-20261109/recovered/p18-base-profile-ar-control-v4/collection-manifest.json",
+      "bytes": 539082,
+      "sha256": "232e9e0022296c4af7776a731befdcab4bae4f4a5cc73042565adbdb5f246c0c"
+    },
+    "remaining_capture_snapshot": {
+      "workspace_relative_path": "results/echo-all-p-20261109/scorer-native-doc-delivery-v1/remaining-base-captures-status.json",
+      "bytes": 332,
+      "sha256": "6b1e3ad896602238c45403e6dbdffdd5689faad6214d5c691b1975141df5471d"
+    },
+    "remaining_capture_review": {
+      "workspace_relative_path": "results/echo-all-p-20261109/p18-base-remaining-capture-review-v1.json",
+      "bytes": 5084,
+      "sha256": "3c08bb7844c550e9d2d8e48876d38774069de6c4d4865c7f0101bbc34dc5a228"
+    },
+    "timing_diagnosis": {
+      "workspace_relative_path": "results/echo-all-p-20261109/p18-placeholder-review-v1/timing-contract-addendum2-v1.json",
+      "bytes": 30488,
+      "sha256": "8b39f46a3ca7b1d08812c76f7cc27c0a46dd5ae8107ec57d39c3e3223980fb20"
+    },
+    "original_AR_clean_exit": true,
+    "original_AR_elapsed_seconds": 402.11008358,
+    "native_analysis_complete": false,
+    "diagnostic_capture_launch_admitted": true,
+    "formal_launch_allowed": false,
+    "historical_snapshot_not_current_diagnostic_status": true,
+    "superseded_by": "Base_six_finite_P18_diagnostics"
+  },
+  "Scorer_five_arm_finite_native_evidence": {
+    "scope": "finite exact-protocol off/on operation equivalence and host-ledger arithmetic only; no performance or universal trace claim",
+    "score_source": "scorer_logprob",
+    "report": {
+      "workspace_relative_path": "results/echo-all-p-20261109/p17-source-native-aggregate-v1/scorer-result-v1.json",
+      "bytes": 29063,
+      "sha256": "1403594aff2d983c10cf326de90bfc8511c0e49514eaa881eef6be7ede17f2f0"
+    },
+    "independent_review": {
+      "workspace_relative_path": "results/echo-all-p-20261109/p17-source-native-aggregate-v1/scorer-independent-review-v1.json",
+      "bytes": 26581,
+      "sha256": "4bcbb11ee208250637cd1a6e907f7f80828594b893e1b49b6ef8c80097f1478c"
+    },
+    "pairs": 5,
+    "captures": 10,
+    "production_files": 811,
+    "finite_checks_passed": true,
+    "strict_all_records_equal": [
+      true,
+      false,
+      true,
+      true,
+      true
+    ],
+    "shortening_matched_consumption_counts": {
+      "S": 528,
+      "A": 322,
+      "V": 322,
+      "accepted_non_root": 125
+    },
+    "consumed_proposals": 11,
+    "actual_consumed_shrink_rounds": 9,
+    "canonical_outputs_all_equal": true,
+    "retained_conditional_completion_point_differences": true,
+    "global_trace_completeness_verified": false,
+    "global_buffer_ownership_verified": false,
+    "full83_metrics_ON_counterpart_passed": true,
+    "P17_overall": false,
+    "P18": false,
+    "full83_counterpart_report": {
+      "workspace_relative_path": "results/echo-all-p-20261109/p17-scorer-pair-analysis-v1/matched-result-v1.json",
+      "bytes": 17970,
+      "sha256": "1e9cfac89b0ad24ee0f94e812a4ad9ba3775fce6196a830a6cb37d221d76f64d"
+    },
+    "full83_counterpart_independent_review": {
+      "workspace_relative_path": "results/echo-all-p-20261109/p17-scorer-pair-analysis-v1/independent-review-v1.json",
+      "bytes": 33054,
+      "sha256": "6e5af49744fed5b84b53fd0d566901e2ca9906a6bbe0ea19aef9061de1f154dc"
+    }
+  },
+  "Base_six_finite_P18_diagnostics": {
+    "score_source": "base_full_vocab",
+    "captures": 6,
+    "complete_original_raw_analyses": 6,
+    "fresh_replays": 6,
+    "entire_report_equals_fresh_replay": true,
+    "aggregate": {
+      "workspace_relative_path": "results/echo-all-p-20261109/p18-base-diagnostic-analysis-v8/six-diagnostics-v2.json",
+      "bytes": 9531,
+      "sha256": "1a6ff4abe2a8b881ea96afeb2b18d40c4ee94c38b857fa62fabe5436ea5660cf"
+    },
+    "independent_result_review": {
+      "workspace_relative_path": "results/echo-all-p-20261109/p18-base-diagnostic-analysis-v8/independent-aggregate-review-v1.json",
+      "bytes": 8782,
+      "sha256": "16ce3665ec28bc0ff9964ee013f620ac215565963f0bf7fc60b385776e50317f"
+    },
+    "reader_freeze": {
+      "workspace_relative_path": "results/echo-all-p-20261109/p18-native-component-provider-v7/source-freeze-v7.json",
+      "bytes": 2241,
+      "sha256": "2cfe02f53933303f93c9fa221eacec7517cc9aca73ee4a459a3ec2f4b7d944ec"
+    },
+    "reader_analyzer_review": {
+      "workspace_relative_path": "results/echo-all-p-20261109/p18-diagnostic-analyzer-v8-controls/independent-review-candidate-v1.json",
+      "bytes": 11801,
+      "sha256": "7f96b1c6b24fded5ff2e63da3a0b3e484f375c72231012b0bafe61aa6086b351"
+    },
+    "capture_sequence_terminal": {
+      "workspace_relative_path": "results/echo-all-p-20261109/p18-base-diagnostic-capture-sequence-v4/status.json",
+      "bytes": 1472,
+      "sha256": "5f36b18fc35844e7586137c505925054186bbd940550c6ab01ccf9f760392f8c"
+    },
+    "preserved_original_error": {
+      "workspace_relative_path": "results/echo-all-p-20261109/scorer-native-doc-delivery-v1/original-base-sequence-status.json",
+      "bytes": 346,
+      "sha256": "4f7dfa3f8177b5a7e0a5f2371c23cf13619f8fd03fab31df0a82a7b0097b5361"
+    },
+    "arms": [
+      {
+        "arm": "ar_control",
+        "attempt": "p18-base-profile-ar-control-v4",
+        "analysis": {
+          "workspace_relative_path": "results/echo-all-p-20261109/p18-base-diagnostic-analysis-v8/ar-control.json",
+          "bytes": 21746,
+          "sha256": "41e60e7b3b1e692dc3b0111de6535d4ff7b6d29dcee6afe784305e6fcafb7073"
+        },
+        "collection": {
+          "workspace_relative_path": "results/echo-all-p-20261109/recovered/p18-base-profile-ar-control-v4/collection-manifest.json",
+          "bytes": 539082,
+          "sha256": "232e9e0022296c4af7776a731befdcab4bae4f4a5cc73042565adbdb5f246c0c"
+        },
+        "trusted_fresh_replay": {
+          "workspace_relative_path": "results/echo-all-p-20261109/p18-base-diagnostic-analysis-v8/aggregate-v2-trusted-replays/ar-control.json",
+          "bytes": 21746,
+          "sha256": "41e60e7b3b1e692dc3b0111de6535d4ff7b6d29dcee6afe784305e6fcafb7073"
+        },
+        "actual_members_hashed": 2598,
+        "unknown_TASKs": 1,
+        "timestamp_anomalies": 10
+      },
+      {
+        "arm": "default_fixed",
+        "attempt": "p18-base-profile-default-fixed-v4",
+        "analysis": {
+          "workspace_relative_path": "results/echo-all-p-20261109/p18-base-diagnostic-analysis-v8/default-fixed.json",
+          "bytes": 16091,
+          "sha256": "806beb687c26119225a8899e1a976e99419bcc177ef227722aacde18c116df1f"
+        },
+        "collection": {
+          "workspace_relative_path": "results/echo-all-p-20261109/recovered/p18-base-profile-default-fixed-v4/collection-manifest.json",
+          "bytes": 622035,
+          "sha256": "22c6baf279b20ad894d05014b7dfd3b7f764afdd29d6379917b9197abff5322b"
+        },
+        "trusted_fresh_replay": {
+          "workspace_relative_path": "results/echo-all-p-20261109/p18-base-diagnostic-analysis-v8/aggregate-v2-trusted-replays/default-fixed.json",
+          "bytes": 16091,
+          "sha256": "806beb687c26119225a8899e1a976e99419bcc177ef227722aacde18c116df1f"
+        },
+        "actual_members_hashed": 2925,
+        "unknown_TASKs": 0,
+        "timestamp_anomalies": 4
+      },
+      {
+        "arm": "explicit_fixed",
+        "attempt": "p18-base-profile-explicit-fixed-v4",
+        "analysis": {
+          "workspace_relative_path": "results/echo-all-p-20261109/p18-base-diagnostic-analysis-v8/explicit-fixed.json",
+          "bytes": 16091,
+          "sha256": "b75bc8afe79dced2b263ed01b34f899cae9d5385b662a657a1cf12bb8147db04"
+        },
+        "collection": {
+          "workspace_relative_path": "results/echo-all-p-20261109/recovered/p18-base-profile-explicit-fixed-v4/collection-manifest.json",
+          "bytes": 622077,
+          "sha256": "70f158d2fd5016dac5452aec850e469766220b2472f4c7d19af6c31cb51a9864"
+        },
+        "trusted_fresh_replay": {
+          "workspace_relative_path": "results/echo-all-p-20261109/p18-base-diagnostic-analysis-v8/aggregate-v2-trusted-replays/explicit-fixed.json",
+          "bytes": 16091,
+          "sha256": "b75bc8afe79dced2b263ed01b34f899cae9d5385b662a657a1cf12bb8147db04"
+        },
+        "actual_members_hashed": 2925,
+        "unknown_TASKs": 0,
+        "timestamp_anomalies": 4
+      },
+      {
+        "arm": "confidence_tau0",
+        "attempt": "p18-base-profile-confidence-tau0-v4",
+        "analysis": {
+          "workspace_relative_path": "results/echo-all-p-20261109/p18-base-diagnostic-analysis-v8/confidence-tau0.json",
+          "bytes": 16095,
+          "sha256": "2d846b0ac0893966cdd01c16fd3a657406d8bd0564e6169f6087ab99534425b8"
+        },
+        "collection": {
+          "workspace_relative_path": "results/echo-all-p-20261109/recovered/p18-base-profile-confidence-tau0-v4/collection-manifest.json",
+          "bytes": 621472,
+          "sha256": "fbc2093ebea2d3044dcb5413279e9d788a1291f79da3d3a5dab29ae7db74a6b5"
+        },
+        "trusted_fresh_replay": {
+          "workspace_relative_path": "results/echo-all-p-20261109/p18-base-diagnostic-analysis-v8/aggregate-v2-trusted-replays/confidence-tau0.json",
+          "bytes": 16095,
+          "sha256": "2d846b0ac0893966cdd01c16fd3a657406d8bd0564e6169f6087ab99534425b8"
+        },
+        "actual_members_hashed": 2923,
+        "unknown_TASKs": 0,
+        "timestamp_anomalies": 4
+      },
+      {
+        "arm": "confidence_shortening",
+        "attempt": "p18-base-profile-confidence-shortening-v4",
+        "analysis": {
+          "workspace_relative_path": "results/echo-all-p-20261109/p18-base-diagnostic-analysis-v8/confidence-shortening.json",
+          "bytes": 21302,
+          "sha256": "d7d344bcda6098219987ba2ad1a0bea3ff541771a8a72ae542da6e9645607c5c"
+        },
+        "collection": {
+          "workspace_relative_path": "results/echo-all-p-20261109/recovered/p18-base-profile-confidence-shortening-v4/collection-manifest.json",
+          "bytes": 733214,
+          "sha256": "9e88ce0bd4e209b02f4a3d921c3e4e8442a0250f2eee4a0d7b8c4ffdd771b420"
+        },
+        "trusted_fresh_replay": {
+          "workspace_relative_path": "results/echo-all-p-20261109/p18-base-diagnostic-analysis-v8/aggregate-v2-trusted-replays/confidence-shortening.json",
+          "bytes": 21302,
+          "sha256": "d7d344bcda6098219987ba2ad1a0bea3ff541771a8a72ae542da6e9645607c5c"
+        },
+        "actual_members_hashed": 3343,
+        "unknown_TASKs": 0,
+        "timestamp_anomalies": 8
+      },
+      {
+        "arm": "confidence_conservative",
+        "attempt": "p18-base-profile-confidence-conservative-v4",
+        "analysis": {
+          "workspace_relative_path": "results/echo-all-p-20261109/p18-base-diagnostic-analysis-v8/confidence-conservative.json",
+          "bytes": 21300,
+          "sha256": "75b0490cf83820c923709e110f2a0ea4c8bce0888b90d7c340705df25bcce9dc"
+        },
+        "collection": {
+          "workspace_relative_path": "results/echo-all-p-20261109/recovered/p18-base-profile-confidence-conservative-v4/collection-manifest.json",
+          "bytes": 653873,
+          "sha256": "000712eb117c09b1b87cca692aea010245ff22dda8ff2c27645a1cc98bf35fc1"
+        },
+        "trusted_fresh_replay": {
+          "workspace_relative_path": "results/echo-all-p-20261109/p18-base-diagnostic-analysis-v8/aggregate-v2-trusted-replays/confidence-conservative.json",
+          "bytes": 21300,
+          "sha256": "75b0490cf83820c923709e110f2a0ea4c8bce0888b90d7c340705df25bcce9dc"
+        },
+        "actual_members_hashed": 3046,
+        "unknown_TASKs": 0,
+        "timestamp_anomalies": 8
+      }
+    ],
+    "independent_raw_files_hashed": 17760,
+    "independent_raw_bytes_hashed": 2727568702,
+    "independent_archive_bytes_hashed": 278463167,
+    "independent_TASK_rows": 211787,
+    "independent_compact_copy_pairs": 16288,
+    "unattributed_TASKs_retained": 1,
+    "timestamp_diagnostics_retained": 38,
+    "finite_diagnostic_readiness_reviewed": true,
+    "diagnostic_analysis_passed": true,
+    "formal_performance_samples": 0,
+    "formal_collection_preparation_review_pending": false,
+    "grants_Scorer": false,
+    "global_trace_completeness_verified": false,
+    "global_buffer_ownership_verified": false,
+    "CPU_device_clock_alignment_verified": false,
+    "physical_drain_verified": false,
+    "P17_overall": false,
+    "P18": false,
+    "separate_formal_preparation_review": {
+      "workspace_relative_path": "results/echo-all-p-20261109/p18-base-formal-tool-controls-v5/independent-preparation-review-candidate-v5.json",
+      "bytes": 21063,
+      "sha256": "ad2c3f5c458fdf66f46ae6956c970cb53281ba9148bf4da2b2585ad6b4064b34"
+    },
+    "separate_first_original_analysis_recovery": {
+      "workspace_relative_path": "results/echo-all-p-20261109/p18-base-formal-analysis-recovery-v1/original-evidence-v1.json",
+      "bytes": 2308,
+      "sha256": "7487f875422ec61adca585cb2aec3b80931e33c0abe6b430368d2d1a2362b40c"
+    },
+    "formal_performance_result_review_pending": true
+  },
+  "Scorer_full83_metrics_ON_and_logical_pair": {
+    "score_source": "scorer_logprob",
+    "model_attempt": "scorer-p17-on-r5-v1",
+    "modes": 12,
+    "cases_per_run": 83,
+    "paired_logical_records": 6975,
+    "own_metrics_ON_P14": true,
+    "own_metrics_ON_P15": true,
+    "own_metrics_ON_P16": true,
+    "own_metrics_ON_comparison": {
+      "workspace_relative_path": "results/echo-all-p-20261109/cpu-ci/scorer-p17-on-r5-v1-comparison-v1-single-thread-7200/comparison-v3.json",
+      "bytes": 226706,
+      "sha256": "8053de473a895f8109bd6e79b36612790321aea9909d7c0f9b8f4395567e93c7"
+    },
+    "own_metrics_ON_CPU_status": {
+      "workspace_relative_path": "results/echo-all-p-20261109/cpu-ci/scorer-p17-on-r5-v1-comparison-v1-single-thread-7200/status.json",
+      "bytes": 1636,
+      "sha256": "7b95ee1f0c1863370f3d86a1e9dd23dbed9ceffef72db5241feb22fc95ee9e2d"
+    },
+    "own_metrics_ON_CPU_collection": {
+      "workspace_relative_path": "results/echo-all-p-20261109/cpu-ci/scorer-p17-on-r5-v1-comparison-v1-single-thread-7200/collection-receipt.json",
+      "bytes": 1766195,
+      "sha256": "c065ea1d585f3a0d7999628c4451698cd839d1e5ed1efb5ca6cd894e4351ac20"
+    },
+    "own_metrics_ON_original_collection_receipt": {
+      "workspace_relative_path": "results/echo-all-p-20261109/receipts/20261110T000451736643Z-scorer-p17-on-r5-v1-comparison-single-thread-collect.json",
+      "bytes": 1766195,
+      "sha256": "c065ea1d585f3a0d7999628c4451698cd839d1e5ed1efb5ca6cd894e4351ac20"
+    },
+    "logical_pair": {
+      "workspace_relative_path": "results/echo-all-p-20261109/p17-scorer-pair-analysis-v1/matched-result-v1.json",
+      "bytes": 17970,
+      "sha256": "1e9cfac89b0ad24ee0f94e812a4ad9ba3775fce6196a830a6cb37d221d76f64d"
+    },
+    "independent_result_review": {
+      "workspace_relative_path": "results/echo-all-p-20261109/p17-scorer-pair-analysis-v1/independent-review-v1.json",
+      "bytes": 33054,
+      "sha256": "6e5af49744fed5b84b53fd0d566901e2ca9906a6bbe0ea19aef9061de1f154dc"
+    },
+    "byte_identical_independent_replay": {
+      "workspace_relative_path": "results/echo-all-p-20261109/p17-scorer-pair-analysis-v1/independent-replay-v1.json",
+      "bytes": 17970,
+      "sha256": "1e9cfac89b0ad24ee0f94e812a4ad9ba3775fce6196a830a6cb37d221d76f64d"
+    },
+    "comparator": {
+      "workspace_relative_path": "results/echo-all-p-20261109/compare_scorer_p17_full83_v2.py",
+      "bytes": 19119,
+      "sha256": "cf4597d6c880d88203bc443f96917f30a443c0e8ed105b2a6e7fbcf679cea777"
+    },
+    "model_collection": {
+      "workspace_relative_path": "results/echo-all-p-20261109/recovered/scorer-p17-on-r5-v1/collection-manifest.json",
+      "bytes": 640952,
+      "sha256": "0a96ca66d8593eeab2f3383713d9a8d0f2ab7752d98f5cdb4de269857d762c35"
+    },
+    "production_manifest": {
+      "workspace_relative_path": "results/echo-all-p-20261109/recovered/scorer-p17-on-r5-v1/staged-manifest.json",
+      "bytes": 378762,
+      "sha256": "5f02332527fffd536ce50aa71894d807e47644d7650a2236fe09ab689229b11b"
+    },
+    "source_changed": [],
+    "raw_changed": [],
+    "proof_changed": [],
+    "production_inventory_records": 811,
+    "python_entity_records": 809,
+    "installed_native_library_link_records": 2,
+    "native_so_entities_collected": false,
+    "native_so_entities_locally_rehashed": false,
+    "original_tar_rehashed_in_logical_pair_review": false,
+    "independent_targeted_controls": 30,
+    "P0_open": 0,
+    "P1_open": 0,
+    "P2_open": 0,
+    "logical_metrics_reviewed": true,
+    "grants_Base": false,
+    "formal_performance_result": false,
+    "global_trace_completeness_verified": false,
+    "global_buffer_ownership_verified": false,
+    "P17_overall": false,
+    "P18": false
+  }
+}
