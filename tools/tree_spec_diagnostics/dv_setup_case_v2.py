@@ -10,7 +10,8 @@ from pathlib import Path
 ROOT = Path('/workspace/dv-gear-prose-20261130-a1')
 SRC_CASE = ROOT / 'cases/dv-gear-prose-timing2'
 MANIFESTS = {'source-dv-a6': 'source-dv-a6-manifest.json', 'source-dv-a7': 'source-dv-a7-manifest.json',
-           'source-dv-a8': 'source-dv-a8-manifest.json', 'source-dv-a9': 'source-dv-a9-manifest.json', 'source-dv-a10': 'source-dv-a10-manifest.json'}
+           'source-dv-a8': 'source-dv-a8-manifest.json', 'source-dv-a9': 'source-dv-a9-manifest.json', 'source-dv-a10': 'source-dv-a10-manifest.json',
+            'source-dv-a11': 'source-dv-a11-manifest.json'}
 
 def sha(p):
     return hashlib.sha256(Path(p).read_bytes()).hexdigest()
