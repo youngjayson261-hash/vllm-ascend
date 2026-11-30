@@ -284,6 +284,7 @@ def _cb_host_build_before(a, kw):
             "warm": getattr(b, "_full_tree_metadata", None) is not None,
             "sw": getattr(b, "_full_tree_width", None),
             "sreq": getattr(b, "_full_tree_request_id", None),
+            "rebinds": int(getattr(b, "full_tree_width_rebinds", 0) or 0),
             "reset": getattr(b, "_dv_reset_by", None) or "init",
             "complete": None,
             "fails": "",
@@ -361,7 +362,12 @@ def _cb_host_build_after(r, a, kw):
         if pre is None or not pre["tree"]:
             return
         tree = _arg(a, kw, 11, "shared_gdn_tree")
-        if not pre["warm"]:
+        # A warm descriptor of another gear width was taken: only the shared
+        # per-row lengths were rewritten, no from-scratch build ran.
+        reb = int(getattr(b, "full_tree_width_rebinds", 0) or 0) - int(pre.get("rebinds", 0) or 0)
+        if reb > 0:
+            reason = "rebind"
+        elif not pre["warm"]:
             reason = "nowarm_from_" + str(pre["reset"])
         elif not pre["complete"]:
             reason = "incomplete_" + (pre["fails"] or "unknown")
