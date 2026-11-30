@@ -80,8 +80,11 @@ def check_truncated_prune(test, layout, result, tau):
         # A parent is never selected after its child, so the prefix is a tree.
         for slot in range(1, k):
             parent = int(parents[r, slot])
-            test.assertTrue(1 <= parent <= slot, (r, slot, parent))
-            test.assertEqual(int(depths[r, slot]), int(depths[r, parent - 1]) + 1)
+            test.assertTrue(0 <= parent <= slot, (r, slot, parent))
+            if parent == 0:
+                test.assertEqual(int(depths[r, slot]), 1)
+            else:
+                test.assertEqual(int(depths[r, slot]), int(depths[r, parent - 1]) + 1)
         test.assertEqual(reachable(layout, r), set(range(1, k + 1)), r)
         test.assertFalse(layout.visibility[r, k:].cpu().any(), r)
         test.assertFalse(layout.visibility[r, :, k:].cpu().any(), r)
@@ -102,10 +105,15 @@ class KernelScoresTest(unittest.TestCase):
             # Best-first selection: cumulative scores never increase.
             self.assertTrue(torch.all(scores[r, 1:] <= scores[r, :-1] + 1e-6), scores[r])
             for slot in range(1, budget):
+                # Node ids grow with the selection order: a child is selected
+                # after its parent, and a root child has parent id 0.
                 parent = int(parents[r, slot])
-                self.assertGreaterEqual(parent, 1)
-                self.assertLessEqual(scores[r, slot].item(), scores[r, parent - 1].item() + 1e-6)
-                self.assertEqual(int(depths[r, slot]), int(depths[r, parent - 1]) + 1)
+                self.assertTrue(0 <= parent <= slot, (r, slot, parent))
+                if parent == 0:
+                    self.assertEqual(int(depths[r, slot]), 1)
+                else:
+                    self.assertLessEqual(scores[r, slot].item(), scores[r, parent - 1].item() + 1e-6)
+                    self.assertEqual(int(depths[r, slot]), int(depths[r, parent - 1]) + 1)
 
     def test_without_scores_buffer_kernel_matches(self):
         device = torch.device("npu:0")
@@ -140,8 +148,9 @@ class PruneTest(unittest.TestCase):
         # Only num_nodes and the visibility of cut nodes change.
         for name in ("tokens", "depths", "parents", "first_child", "next_sibling", "node_scores"):
             self.assertTrue(torch.equal(getattr(layout, name), before[name]), name)
-        k = max(counts)
-        self.assertTrue(torch.equal(layout.visibility[:, :k, :k], before["visibility"][:, :k, :k]))
+        # Admitted nodes keep exactly the ancestor visibility they had.
+        for r, k in enumerate(counts):
+            self.assertTrue(torch.equal(layout.visibility[r, :k, :k], before["visibility"][r, :k, :k]), (r, k))
 
     def test_nothing_admitted_publishes_zero_nodes(self):
         layout = self._built()
