@@ -115,6 +115,18 @@ class ModelAclGraphManager(ModelCudaGraphManager):
         if super().needs_capture():
             set_graph_params(self.capture_sizes)
 
+    @property
+    def admitted_gears(self) -> tuple[int, ...]:
+        """Token widths of FULL graphs that verify a tau-pruned tree.
+
+        A gear ``w`` runs ``w`` rows per request; the admitted nodes are the
+        first ``k`` slots, so ``w >= 1 + k`` verifies the whole admitted tree.
+        Capturing such graphs needs the tree inputs of the GDN metadata bound
+        per width (today they are bound to ``1 + budget`` only), so no gear is
+        advertised until that lands and the model runner keeps the full width.
+        """
+        return ()
+
     def _init_candidates(self) -> None:
         super()._init_candidates()
         from vllm_ascend.worker.v2.spec_decode.tree.shape import TreeShape
