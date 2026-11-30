@@ -30,6 +30,10 @@ spec['source'] = source
 spec['source_manifest'] = MANIFESTS[source]
 spec['source_manifest_sha256'] = sha(ROOT / spec['source_manifest'])
 spec['engine']['additional_config']['tree_spec_config']['tau'] = float(tau)
+if name.startswith('prof-'):
+    # torch profiler on the warmup request only; the engine must be created with profiler_config
+    spec['profile_warmup'] = True
+    spec['engine']['profiler_config'] = {'profiler': 'torch', 'torch_profiler_dir': str(CASE / 'torch-profiler')}
 files = {k: v for k, v in spec['files'].items() if k not in ('selection.json', 'diagnostics/run_case.py')}
 files['diagnostics/run_case_v2.py'] = sha(ROOT / 'diagnostics/run_case_v2.py')
 files[selection] = sha(ROOT / selection)
