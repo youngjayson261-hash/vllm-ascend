@@ -18,7 +18,6 @@
 #
 from collections.abc import Callable, Mapping
 from contextlib import contextmanager
-from dataclasses import replace
 from typing import Any
 
 import torch
@@ -51,6 +50,7 @@ from vllm_ascend.compilation.updatable_graph import (
 from vllm_ascend.distributed.expert_transfer import expert_offload_utils as expert_offload
 from vllm_ascend.utils import use_updatable_graph, vllm_version_is
 from vllm_ascend.worker.v2.spec_decode.tree.admitted_width import (
+    full_width_remap,
     gear_capture_descs,
     served_gears,
     token_keyed_candidates,
@@ -159,8 +159,15 @@ class ModelAclGraphManager(ModelCudaGraphManager):
             # A tau-pruned tree only needs the rows of its admitted nodes, so
             # every capture size is also captured as a narrower gear: one graph
             # per (size, gear) that splits the size into uniform requests. The
-            # dispatch table then serves the smallest graph of the batch's gear.
-            descs = gear_capture_descs(self._capture_descs.get(CUDAGraphMode.FULL, ()), query_len, self.max_num_reqs)
+            # gears are derived from the raw capture sizes because the core
+            # rounds them all up to the query length. The dispatch table then
+            # serves the smallest graph of the batch's gear.
+            descs = gear_capture_descs(
+                self._capture_descs.get(CUDAGraphMode.FULL, ()),
+                self.compilation_config.cudagraph_capture_sizes or (),
+                query_len,
+                self.max_num_reqs,
+            )
             self._capture_descs[CUDAGraphMode.FULL] = descs
             # Cores with a separate decode routine keep their descriptors here.
             if (decode_descs := getattr(self, "_decode_descs", None)) is not None:
@@ -170,14 +177,7 @@ class ModelAclGraphManager(ModelCudaGraphManager):
             # builder views the full-width layout through these widths.
             register_tree_query_widths([query_len, *(d.uniform_token_count for d in descs)])
             return
-        remap = {}
-        for desc in self._capture_descs.get(CUDAGraphMode.FULL, ()):
-            if desc.uniform_token_count == query_len:
-                remap[desc] = desc
-            elif desc.uniform_token_count is None and desc.num_tokens % query_len == 0:
-                num_reqs = desc.num_tokens // query_len
-                if 0 < num_reqs <= self.max_num_reqs:
-                    remap[desc] = replace(desc, num_reqs=num_reqs, uniform_token_count=query_len)
+        remap = dict(full_width_remap(self._capture_descs.get(CUDAGraphMode.FULL, ()), query_len, self.max_num_reqs))
         if CUDAGraphMode.FULL in self._capture_descs:
             self._capture_descs[CUDAGraphMode.FULL] = list(remap.values())
         for key, candidates in self._candidates.items():

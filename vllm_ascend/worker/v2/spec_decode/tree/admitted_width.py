@@ -73,30 +73,51 @@ def gear_layouts(sizes: Sequence[int], gears: Sequence[int], max_num_reqs: int) 
     return layouts
 
 
-def gear_capture_descs(descs: Sequence[Any], query_len: int, max_num_reqs: int) -> list[Any]:
-    """Capture descriptors of every ``(size, gear)`` tree graph, largest first.
+def full_width_remap(descs: Sequence[Any], query_len: int, max_num_reqs: int) -> list[tuple[Any, Any]]:
+    """``(core descriptor, full-width tree descriptor)`` of the core FULL graphs.
 
-    ``descs`` are the FULL descriptors the core built (``num_ubatches == 1``).
-    Each is re-issued once per gear its token count splits into, carrying that
-    gear's request count and uniform width so the tree mask of the graph is
-    the one of the gear. The 1-row graph has no draft row and is dropped, as
-    the upstream tree remap does.
+    This is the tree remap of the graph manager: a core descriptor that is
+    already uniform at the tree width is kept as is, a token counted one is
+    re-issued for ``num_tokens // query_len`` requests of the tree width, and
+    any other one has no tree-shaped twin and is left out.
     """
-    by_tokens: dict[int, list[Any]] = {}
+    pairs: list[tuple[Any, Any]] = []
+    for desc in descs:
+        if desc.uniform_token_count == query_len:
+            pairs.append((desc, desc))
+        elif desc.uniform_token_count is None and desc.num_tokens % query_len == 0:
+            num_reqs = desc.num_tokens // query_len
+            if 0 < num_reqs <= max_num_reqs:
+                pairs.append((desc, replace(desc, num_reqs=num_reqs, uniform_token_count=query_len)))
+    return pairs
+
+
+def gear_capture_descs(descs: Sequence[Any], sizes: Sequence[int], query_len: int, max_num_reqs: int) -> list[Any]:
+    """Capture descriptors of every tree graph, full width and gears, largest first.
+
+    ``descs`` are the FULL descriptors the core built and ``sizes`` the raw
+    ``cudagraph_capture_sizes``. The gears cannot be read off ``descs``: under
+    a decode-only graph mode the core rounds every capture size up to the
+    decode query length, so ``1/17/33/49/65`` all collapse into the single
+    ``(65, 1, 65)`` descriptor. Every core descriptor of a single microbatch
+    is therefore taken as the template of the gear graphs and re-issued once
+    per ``(size, gear)`` layout with that layout's token count, request count
+    and uniform width, so the tree mask of the graph is the one of the gear.
+    The full-width graphs come first; the 1-row graph has no draft row and is
+    dropped, as the tree remap does.
+    """
+    out = [tree for _, tree in full_width_remap(descs, query_len, max_num_reqs)]
+    templates: dict[tuple[int, int | None], Any] = {}
     for desc in descs:
         if desc.num_ubatches == 1:
-            by_tokens.setdefault(desc.num_tokens, []).append(desc)
-    sizes = list(by_tokens)
+            templates.setdefault((desc.num_active_loras, desc.max_query_len), desc)
     layouts = gear_layouts(sizes, gear_widths(sizes, query_len), max_num_reqs)
-    out = list(
-        dict.fromkeys(
-            replace(desc, num_reqs=num_reqs, uniform_token_count=gear)
-            for num_tokens, num_reqs, gear in layouts
-            for desc in by_tokens[num_tokens]
-        )
+    out.extend(
+        replace(template, num_tokens=num_tokens, num_reqs=num_reqs, uniform_token_count=gear)
+        for template in templates.values()
+        for num_tokens, num_reqs, gear in layouts
     )
-    out.sort(key=lambda d: d.num_tokens, reverse=True)
-    return out
+    return sorted(dict.fromkeys(out), key=lambda d: d.num_tokens, reverse=True)
 
 
 def served_gears(descs: Sequence[Any], query_len: int, max_num_reqs: int) -> tuple[int, ...]:

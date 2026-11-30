@@ -403,40 +403,90 @@ class TestGearDispatch(unittest.TestCase):
         self.assertEqual(admitted.served_gears(descs, FULL, 2), ())
 
 
-def _core_descs(sizes):
-    """What the core builds per capture size: one FULL graph for one request."""
-    return [_desc(size, 1, None) for size in sizes]
+def _core_descs(sizes, max_num_reqs=1):
+    """What the core builds under a decode-only graph mode: every capture size
+    is rounded up to the decode query length and collapses into one descriptor
+    per request count."""
+    descs = []
+    for size in sizes:
+        rounded = -(-size // FULL) * FULL
+        num_reqs = rounded // FULL
+        if num_reqs > max_num_reqs:
+            continue
+        desc = _desc(rounded, num_reqs, FULL)
+        if desc not in descs:
+            descs.append(desc)
+    return descs
+
+
+class TestFullWidthRemap(unittest.TestCase):
+    def test_uniform_core_descriptor_is_kept(self):
+        desc = _desc(65, 1, 65)
+        self.assertEqual(admitted.full_width_remap([desc], FULL, 1), [(desc, desc)])
+
+    def test_token_counted_descriptor_becomes_uniform(self):
+        desc = _desc(130, 2, None)
+        self.assertEqual(admitted.full_width_remap([desc], FULL, 2), [(desc, _desc(130, 2, 65))])
+
+    def test_other_widths_and_request_counts_are_left_out(self):
+        self.assertEqual(admitted.full_width_remap([_desc(17, 1, None), _desc(130, 2, None)], FULL, 1), [])
+        self.assertEqual(admitted.full_width_remap([_desc(16, 1, 16)], FULL, 1), [])
 
 
 class TestGearCaptureDescs(unittest.TestCase):
-    def test_core_sizes_become_one_graph_per_gear(self):
-        descs = admitted.gear_capture_descs(_core_descs([1, 17, 33, 49, 65]), FULL, 1)
+    SIZES = [1, 17, 33, 49, 65]
+
+    def test_rounded_core_descriptors_still_yield_one_graph_per_size(self):
+        core = _core_descs(self.SIZES)
+        self.assertEqual([(d.num_tokens, d.num_reqs, d.uniform_token_count) for d in core], [(65, 1, 65)])
+        descs = admitted.gear_capture_descs(core, self.SIZES, FULL, 1)
         self.assertEqual(
             [(d.num_tokens, d.num_reqs, d.uniform_token_count) for d in descs],
             [(65, 1, 65), (49, 1, 49), (33, 1, 33), (17, 1, 17)],
         )
 
+    def test_token_counted_core_descriptors_template_the_same_graphs(self):
+        # Cores that keep one descriptor per size template the same graphs.
+        per_size = [_desc(size, 1, None) for size in self.SIZES]
+        self.assertEqual(
+            admitted.gear_capture_descs(per_size, self.SIZES, FULL, 1),
+            admitted.gear_capture_descs(_core_descs(self.SIZES), self.SIZES, FULL, 1),
+        )
+
     def test_draft_depth_size_joins_the_gears(self):
         # The platform merges 1 + draft_depth (16) into the capture sizes.
-        descs = admitted.gear_capture_descs(_core_descs([1, 16, 17, 33, 49, 65]), FULL, 1)
+        sizes = [1, 16, 17, 33, 49, 65]
+        descs = admitted.gear_capture_descs(_core_descs(sizes), sizes, FULL, 1)
         self.assertEqual([d.uniform_token_count for d in descs], [65, 49, 33, 17, 16])
 
     def test_microbatch_graphs_are_left_out(self):
         core = _core_descs([17, 33])
         core.append(_desc(34, 2, None, num_ubatches=2))
-        descs = admitted.gear_capture_descs(core, FULL, 2)
-        self.assertEqual([(d.num_tokens, d.num_reqs, d.num_ubatches) for d in descs], [(33, 1, 1), (17, 1, 1)])
+        descs = admitted.gear_capture_descs(core, [17, 33], FULL, 2)
+        self.assertEqual(
+            [(d.num_tokens, d.num_reqs, d.num_ubatches) for d in descs], [(65, 1, 1), (33, 1, 1), (17, 1, 1)]
+        )
 
     def test_sizes_beyond_the_full_width_split_by_request_count(self):
-        descs = admitted.gear_capture_descs(_core_descs([1, 17, 33, 49, 65, 130]), FULL, 2)
+        sizes = [1, 17, 33, 49, 65, 130]
+        descs = admitted.gear_capture_descs(_core_descs(sizes, 2), sizes, FULL, 2)
         self.assertEqual(
             [(d.num_tokens, d.num_reqs, d.uniform_token_count) for d in descs],
             [(130, 2, 65), (65, 1, 65), (49, 1, 49), (33, 1, 33), (17, 1, 17)],
         )
 
+    def test_full_width_survives_without_a_full_width_size(self):
+        sizes = [1, 17, 33, 49]
+        descs = admitted.gear_capture_descs(_core_descs(sizes), sizes, FULL, 1)
+        self.assertEqual(
+            [(d.num_tokens, d.uniform_token_count) for d in descs], [(65, 65), (49, 49), (33, 33), (17, 17)]
+        )
+
     def test_no_full_graphs_yields_nothing(self):
-        self.assertEqual(admitted.gear_capture_descs([], FULL, 1), [])
-        self.assertEqual(admitted.gear_capture_descs(_core_descs([1]), FULL, 1), [])
+        self.assertEqual(admitted.gear_capture_descs([], self.SIZES, FULL, 1), [])
+        self.assertEqual(
+            admitted.served_gears(admitted.gear_capture_descs(_core_descs([1]), [1], FULL, 1), FULL, 1), ()
+        )
 
 
 class TestTreeQueryWidths(unittest.TestCase):
