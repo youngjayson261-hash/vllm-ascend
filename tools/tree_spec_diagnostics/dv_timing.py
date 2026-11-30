@@ -255,13 +255,133 @@ def _cb_select(r, a, kw):
 
 def _cb_select_before(a, kw):
     # ``select_full_tree_inputs(self, active, pools)`` drops the warm descriptor
-    # whenever ``active`` differs from the bound layout; count those flips.
+    # whenever ``active`` differs from the bound layout; count those flips and
+    # tag the builder so a later build can attribute its cold start.
     if _cur is not None:
         try:
             if a[1] != getattr(a[0], "_using_full_tree_inputs", None):
                 _cur.extra["n_select_flip"] = _cur.extra.get("n_select_flip", 0) + 1
+                a[0]._dv_reset_by = "select"
         except Exception:
             pass
+
+
+def _arg(a, kw, pos, name, default=None):
+    return kw[name] if name in kw else (a[pos] if len(a) > pos else default)
+
+
+def _cb_host_build_before(a, kw):
+    # State of the host builder at the door of ``build``: the refresh test and
+    # the reset of a stale descriptor both happen inside, so this is the only
+    # point where "was warm for another width / request / shape" is visible.
+    if _cur is None:
+        return
+    try:
+        b = a[0]
+        tree = _arg(a, kw, 11, "shared_gdn_tree")
+        pre = {
+            "tree": tree is not None,
+            "warm": getattr(b, "_full_tree_metadata", None) is not None,
+            "sw": getattr(b, "_full_tree_width", None),
+            "sreq": getattr(b, "_full_tree_request_id", None),
+            "reset": getattr(b, "_dv_reset_by", None) or "init",
+            "complete": None,
+            "fails": "",
+        }
+        b._dv_pre = pre
+        if tree is None:
+            _cur.extra["n_gb_notree"] = _cur.extra.get("n_gb_notree", 0) + 1
+            if pre["warm"]:
+                b._dv_reset_by = "notree"
+    except Exception:
+        pass
+
+
+def _reuse_fails(b, common, tree, nacc, dw, nar) -> str:
+    """Names of the ``_can_reuse_full_tree_metadata`` conditions that fail."""
+    import numpy as np
+
+    cfg = getattr(b, "vllm_config", None)
+    checks = [
+        ("fullgraph", bool(getattr(b, "use_full_cuda_graph", False))),
+        ("spec", bool(getattr(b, "use_spec_decode", False))),
+        ("pp", getattr(getattr(cfg, "parallel_config", None), "pipeline_parallel_size", 1) == 1),
+        (
+            "reqid",
+            (not getattr(getattr(cfg, "scheduler_config", None), "async_scheduling", False))
+            or tree.request_id is not None,
+        ),
+        ("adaptive", not getattr(getattr(b, "speculative_config", None), "enable_adaptive_verification", False)),
+        ("capture", not getattr(common, "for_cudagraph_capture", False)),
+        ("pcp", getattr(common, "pcp_context", None) is None),
+        ("slots", getattr(b, "spec_tree_slots", None) == tree.slots),
+        ("convw", getattr(b, "spec_conv_width", None) == tree.conv_width),
+        ("width", 1 < tree.width <= tree.slots),
+        ("reqs", nar == common.num_reqs == tree.rows),
+        ("tokens", common.num_actual_tokens == tree.rows * tree.width),
+        ("maxq", common.max_query_len == tree.width),
+        ("qsl", tuple(common.query_start_loc_cpu.shape) == (tree.rows + 1,)),
+    ]
+    try:
+        qsl = common.query_start_loc_cpu.numpy()
+        checks.append(("qsl0", bool(qsl[0] == 0)))
+        checks.append(("qslw", bool((np.diff(qsl) == tree.width).all())))
+    except Exception:
+        checks.append(("qsl_np", False))
+    checks.append(("dw", dw is not None and dw.device.type == "cpu" and dw.shape == (tree.rows,)))
+    try:
+        checks.append(("dwv", dw is not None and bool((dw.numpy() == tree.width - 1).all())))
+    except Exception:
+        checks.append(("dwv", False))
+    checks.append(("nacc", nacc is not None and nacc.shape == (tree.rows,)))
+    checks.append(("bt", common.block_table_tensor.shape[0] == common.seq_lens.shape[0] == tree.rows))
+    return ",".join(name for name, ok in checks if not ok)
+
+
+def _cb_reuse(r, a, kw):
+    if _cur is not None:
+        try:
+            pre = getattr(a[0], "_dv_pre", None)
+            if pre is not None:
+                pre["complete"] = bool(r)
+                if not r:
+                    pre["fails"] = _reuse_fails(a[0], a[1], a[2], a[3], a[4], a[5])
+        except Exception:
+            pass
+
+
+def _cb_host_build_after(r, a, kw):
+    # Why this build took the from-scratch path (or refreshed), attributed to
+    # the event that left the descriptor cold when that is the cause.
+    if _cur is None:
+        return
+    try:
+        b = a[0]
+        pre = getattr(b, "_dv_pre", None)
+        if pre is None or not pre["tree"]:
+            return
+        tree = _arg(a, kw, 11, "shared_gdn_tree")
+        if not pre["warm"]:
+            reason = "nowarm_from_" + str(pre["reset"])
+        elif not pre["complete"]:
+            reason = "incomplete_" + (pre["fails"] or "unknown")
+        elif pre["sw"] != tree.width:
+            reason = f"width{pre['sw']}to{tree.width}"
+        elif pre["sreq"] != tree.request_id:
+            reason = "req"
+        else:
+            reason = "refresh"
+        key = "n_gb_" + reason.replace(",", "+")
+        _cur.extra[key] = _cur.extra.get(key, 0) + 1
+        if reason == "refresh":
+            b._dv_reset_by = None
+        elif getattr(b, "_full_tree_metadata", None) is None:
+            # The from-scratch build did not leave a warm descriptor behind.
+            b._dv_reset_by = "nocache_" + reason
+        else:
+            b._dv_reset_by = None
+    except Exception:
+        pass
 
 
 def _cb_generic_before(a, kw):
@@ -275,9 +395,12 @@ def _cb_generic_before(a, kw):
         if tree is None:
             _cur.extra["gen_notree"] = _cur.extra.get("gen_notree", 0) + 1
             return
-        warm = getattr(b, "_full_tree_metadata", None) is not None
-        sw = getattr(b, "_full_tree_width", None)
-        sreq = getattr(b, "_full_tree_request_id", None)
+        # ``build`` drops a stale descriptor before calling the parent, so read
+        # the state captured at the door of the host build.
+        pre = getattr(b, "_dv_pre", None)
+        warm = pre["warm"] if pre else getattr(b, "_full_tree_metadata", None) is not None
+        sw = pre["sw"] if pre else getattr(b, "_full_tree_width", None)
+        sreq = pre["sreq"] if pre else getattr(b, "_full_tree_request_id", None)
         if not warm:
             reason = "nowarm"
         elif sw != tree.width:
@@ -335,6 +458,32 @@ def _patch_method(cls, attr, name, after=None, static=False, before=None):
         return False
     wrapped = _wrap(fn, name, after=after, before=before)
     setattr(cls, attr, staticmethod(wrapped) if static else wrapped)
+    return True
+
+
+def _patch_quiet(cls, attr, after=None, before=None):
+    """Wrap a method with hooks only (no timing span, no output)."""
+    fn = getattr(cls, attr, None)
+    if fn is None or getattr(fn, "_dv_timing_name", None) is not None:
+        return False
+
+    @functools.wraps(fn)
+    def wrapper(*a, **kw):
+        if before is not None:
+            try:
+                before(a, kw)
+            except Exception:
+                pass
+        r = fn(*a, **kw)
+        if after is not None:
+            try:
+                after(r, a, kw)
+            except Exception:
+                pass
+        return r
+
+    wrapper._dv_timing_name = attr + ".quiet"
+    setattr(cls, attr, wrapper)
     return True
 
 
@@ -461,7 +610,8 @@ def _cb_page_batch(r, a, kw):
 
 
 def _p_gdn_builder(m):
-    _patch_method(m.AscendGDNHostMetadataBuilder, "build", "gdn_build")
+    _patch_method(m.AscendGDNHostMetadataBuilder, "build", "gdn_build", before=_cb_host_build_before, after=_cb_host_build_after)
+    _patch_quiet(m.AscendGDNHostMetadataBuilder, "_can_reuse_full_tree_metadata", after=_cb_reuse)
     _patch_method(m.AscendGDNHostMetadataBuilder, "try_refresh_tree_group", "gdn_refresh", after=_cb_refresh_group)
     _patch_method(m.AscendGDNHostMetadataBuilder, "select_full_tree_inputs", "gdn_select_inputs", before=_cb_select_before)
     # Fine-grained tree-row metadata: the parent build is the generic
