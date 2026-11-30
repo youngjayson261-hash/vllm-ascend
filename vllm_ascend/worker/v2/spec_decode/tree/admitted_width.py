@@ -26,6 +26,7 @@ from __future__ import annotations
 import copy
 from collections import Counter
 from collections.abc import Mapping, Sequence
+from dataclasses import replace
 from itertools import groupby
 from typing import Any
 
@@ -55,9 +56,7 @@ def gear_widths(sizes: Sequence[int], query_len: int) -> tuple[int, ...]:
     return tuple(sorted({int(s) for s in sizes if 1 < s <= query_len}))
 
 
-def gear_layouts(
-    sizes: Sequence[int], gears: Sequence[int], max_num_reqs: int
-) -> list[tuple[int, int, int]]:
+def gear_layouts(sizes: Sequence[int], gears: Sequence[int], max_num_reqs: int) -> list[tuple[int, int, int]]:
     """``(num_tokens, num_reqs, uniform_token_count)`` of every graph to capture.
 
     A graph of ``s`` tokens captured for gear ``w`` runs ``s // w`` requests of
@@ -72,6 +71,32 @@ def gear_layouts(
             if not remainder and 0 < num_reqs <= max_num_reqs:
                 layouts.append((s, num_reqs, w))
     return layouts
+
+
+def gear_capture_descs(descs: Sequence[Any], query_len: int, max_num_reqs: int) -> list[Any]:
+    """Capture descriptors of every ``(size, gear)`` tree graph, largest first.
+
+    ``descs`` are the FULL descriptors the core built (``num_ubatches == 1``).
+    Each is re-issued once per gear its token count splits into, carrying that
+    gear's request count and uniform width so the tree mask of the graph is
+    the one of the gear. The 1-row graph has no draft row and is dropped, as
+    the upstream tree remap does.
+    """
+    by_tokens: dict[int, list[Any]] = {}
+    for desc in descs:
+        if desc.num_ubatches == 1:
+            by_tokens.setdefault(desc.num_tokens, []).append(desc)
+    sizes = list(by_tokens)
+    layouts = gear_layouts(sizes, gear_widths(sizes, query_len), max_num_reqs)
+    out = list(
+        dict.fromkeys(
+            replace(desc, num_reqs=num_reqs, uniform_token_count=gear)
+            for num_tokens, num_reqs, gear in layouts
+            for desc in by_tokens[num_tokens]
+        )
+    )
+    out.sort(key=lambda d: d.num_tokens, reverse=True)
+    return out
 
 
 def served_gears(descs: Sequence[Any], query_len: int, max_num_reqs: int) -> tuple[int, ...]:
@@ -95,9 +120,7 @@ def served_gears(descs: Sequence[Any], query_len: int, max_num_reqs: int) -> tup
     )
 
 
-def token_keyed_candidates(
-    descs: Sequence[Any], lora_cases: Sequence[int]
-) -> dict[tuple[int, int], list[Any]]:
+def token_keyed_candidates(descs: Sequence[Any], lora_cases: Sequence[int]) -> dict[tuple[int, int], list[Any]]:
     """Dispatch table of token-keyed graphs: ``(num_tokens, lora)`` -> graphs.
 
     Mirrors ``CudaGraphManager._init_candidates``: a batch of ``t`` tokens

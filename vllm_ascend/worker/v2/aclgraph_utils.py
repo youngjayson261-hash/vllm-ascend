@@ -38,6 +38,7 @@ from vllm.v1.worker.gpu.ubatch_utils import UBatchRunner
 from vllm.v1.worker.utils import AttentionGroup
 
 from vllm_ascend.ascend_forward_context import _EXTRA_CTX
+from vllm_ascend.attention.tree_spec import register_tree_query_widths
 from vllm_ascend.compilation.acl_graph import (
     set_graph_params,
     update_full_graph_params,
@@ -50,8 +51,7 @@ from vllm_ascend.compilation.updatable_graph import (
 from vllm_ascend.distributed.expert_transfer import expert_offload_utils as expert_offload
 from vllm_ascend.utils import use_updatable_graph, vllm_version_is
 from vllm_ascend.worker.v2.spec_decode.tree.admitted_width import (
-    gear_layouts,
-    gear_widths,
+    gear_capture_descs,
     served_gears,
     token_keyed_candidates,
 )
@@ -160,23 +160,15 @@ class ModelAclGraphManager(ModelCudaGraphManager):
             # every capture size is also captured as a narrower gear: one graph
             # per (size, gear) that splits the size into uniform requests. The
             # dispatch table then serves the smallest graph of the batch's gear.
-            base = [d for d in self._capture_descs.get(CUDAGraphMode.FULL, ()) if d.num_ubatches == 1]
-            sizes = [d.num_tokens for d in base]
-            layouts = gear_layouts(sizes, gear_widths(sizes, query_len), self.max_num_reqs)
-            by_tokens: dict[int, list[BatchExecutionDescriptor]] = {}
-            for desc in base:
-                by_tokens.setdefault(desc.num_tokens, []).append(desc)
-            descs = list(
-                dict.fromkeys(
-                    replace(desc, num_reqs=num_reqs, uniform_token_count=gear)
-                    for num_tokens, num_reqs, gear in layouts
-                    for desc in by_tokens[num_tokens]
-                )
-            )
-            descs.sort(key=lambda d: d.num_tokens, reverse=True)
+            descs = gear_capture_descs(self._capture_descs.get(CUDAGraphMode.FULL, ()), query_len, self.max_num_reqs)
             self._capture_descs[CUDAGraphMode.FULL] = descs
-            self._decode_descs.clear()
+            # Cores with a separate decode routine keep their descriptors here.
+            if (decode_descs := getattr(self, "_decode_descs", None)) is not None:
+                decode_descs.clear()
             self._candidates = token_keyed_candidates(descs, self.lora_capture_cases)
+            # The tree mask of each graph is sized by its own width; the mask
+            # builder views the full-width layout through these widths.
+            register_tree_query_widths([query_len, *(d.uniform_token_count for d in descs)])
             return
         remap = {}
         for desc in self._capture_descs.get(CUDAGraphMode.FULL, ()):

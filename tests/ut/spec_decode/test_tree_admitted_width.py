@@ -5,18 +5,20 @@
 import importlib.util
 import sys
 import unittest
+from dataclasses import dataclass
 from pathlib import Path
-from types import SimpleNamespace
+from types import ModuleType, SimpleNamespace
 from unittest import mock
 
 import torch
 
-_TREE_DIR = Path(__file__).resolve().parents[3] / "vllm_ascend/worker/v2/spec_decode/tree"
+_REPO = Path(__file__).resolve().parents[3]
+_TREE_DIR = _REPO / "vllm_ascend/worker/v2/spec_decode/tree"
 
 
-def _load(name: str, filename: str):
+def _load_path(name: str, path: Path):
     # Load the module directly so the test never imports the NPU worker package.
-    spec = importlib.util.spec_from_file_location(name, _TREE_DIR / filename)
+    spec = importlib.util.spec_from_file_location(name, path)
     assert spec is not None and spec.loader is not None
     module = importlib.util.module_from_spec(spec)
     sys.modules[name] = module
@@ -24,7 +26,38 @@ def _load(name: str, filename: str):
     return module
 
 
+def _load(name: str, filename: str):
+    return _load_path(name, _TREE_DIR / filename)
+
+
 admitted = _load("_tree_admitted_width_test", "admitted_width.py")
+
+_TREE_CONFIG = [SimpleNamespace(budget=64, tau=0.2)]
+
+
+def _fake_vllm_modules():
+    """Stubs for the two imports ``attention/tree_spec.py`` makes at module level."""
+    vllm = ModuleType("vllm")
+    vllm.config = ModuleType("vllm.config")
+    vllm.config.VllmConfig = object
+    ascend = ModuleType("vllm_ascend")
+    ascend_config = ModuleType("vllm_ascend.ascend_config")
+    ascend_config.get_tree_spec_config = lambda vllm_config=None: _TREE_CONFIG[0]
+    forward_context = ModuleType("vllm_ascend.ascend_forward_context")
+    forward_context._EXTRA_CTX = SimpleNamespace(is_draft_model=False, capturing=False)
+    ascend.ascend_config = ascend_config
+    ascend.ascend_forward_context = forward_context
+    return {
+        "vllm": vllm,
+        "vllm.config": vllm.config,
+        "vllm_ascend": ascend,
+        "vllm_ascend.ascend_config": ascend_config,
+        "vllm_ascend.ascend_forward_context": forward_context,
+    }
+
+
+with mock.patch.dict(sys.modules, _fake_vllm_modules()):
+    tree_spec = _load_path("_tree_spec_widths_test", _REPO / "vllm_ascend/attention/tree_spec.py")
 
 BUDGET = 64
 FULL = BUDGET + 1
@@ -254,14 +287,20 @@ class TestAdmittedWidthStats(unittest.TestCase):
         self.assertIn("widths=17:1,49:1,full:1", stats.summary())
 
 
-def _desc(num_tokens, num_reqs, uniform_token_count, num_active_loras=0):
-    """Stand-in for ``BatchExecutionDescriptor``."""
-    return SimpleNamespace(
-        num_tokens=num_tokens,
-        num_reqs=num_reqs,
-        uniform_token_count=uniform_token_count,
-        num_active_loras=num_active_loras,
-    )
+@dataclass(frozen=True)
+class _Desc:
+    """Stand-in for the frozen ``BatchExecutionDescriptor`` of the core."""
+
+    num_tokens: int
+    num_reqs: int | None
+    uniform_token_count: int | None
+    num_active_loras: int = 0
+    num_ubatches: int = 1
+    max_query_len: int | None = None
+
+
+def _desc(num_tokens, num_reqs, uniform_token_count, num_active_loras=0, **fields):
+    return _Desc(num_tokens, num_reqs, uniform_token_count, num_active_loras, **fields)
 
 
 def _dispatch(table, num_reqs, num_tokens, uniform_token_count):
@@ -362,6 +401,88 @@ class TestGearDispatch(unittest.TestCase):
         # So the model runner must not narrow such a batch at all.
         descs = [_desc(*layout) for layout in admitted.gear_layouts(sizes, gears, 2)]
         self.assertEqual(admitted.served_gears(descs, FULL, 2), ())
+
+
+def _core_descs(sizes):
+    """What the core builds per capture size: one FULL graph for one request."""
+    return [_desc(size, 1, None) for size in sizes]
+
+
+class TestGearCaptureDescs(unittest.TestCase):
+    def test_core_sizes_become_one_graph_per_gear(self):
+        descs = admitted.gear_capture_descs(_core_descs([1, 17, 33, 49, 65]), FULL, 1)
+        self.assertEqual(
+            [(d.num_tokens, d.num_reqs, d.uniform_token_count) for d in descs],
+            [(65, 1, 65), (49, 1, 49), (33, 1, 33), (17, 1, 17)],
+        )
+
+    def test_draft_depth_size_joins_the_gears(self):
+        # The platform merges 1 + draft_depth (16) into the capture sizes.
+        descs = admitted.gear_capture_descs(_core_descs([1, 16, 17, 33, 49, 65]), FULL, 1)
+        self.assertEqual([d.uniform_token_count for d in descs], [65, 49, 33, 17, 16])
+
+    def test_microbatch_graphs_are_left_out(self):
+        core = _core_descs([17, 33])
+        core.append(_desc(34, 2, None, num_ubatches=2))
+        descs = admitted.gear_capture_descs(core, FULL, 2)
+        self.assertEqual([(d.num_tokens, d.num_reqs, d.num_ubatches) for d in descs], [(33, 1, 1), (17, 1, 1)])
+
+    def test_sizes_beyond_the_full_width_split_by_request_count(self):
+        descs = admitted.gear_capture_descs(_core_descs([1, 17, 33, 49, 65, 130]), FULL, 2)
+        self.assertEqual(
+            [(d.num_tokens, d.num_reqs, d.uniform_token_count) for d in descs],
+            [(130, 2, 65), (65, 1, 65), (49, 1, 49), (33, 1, 33), (17, 1, 17)],
+        )
+
+    def test_no_full_graphs_yields_nothing(self):
+        self.assertEqual(admitted.gear_capture_descs([], FULL, 1), [])
+        self.assertEqual(admitted.gear_capture_descs(_core_descs([1]), FULL, 1), [])
+
+
+class TestTreeQueryWidths(unittest.TestCase):
+    def setUp(self):
+        tree_spec._CAPTURED_TREE_WIDTHS = None
+        _TREE_CONFIG[0] = SimpleNamespace(budget=BUDGET, tau=0.2)
+
+    def test_without_tau_only_the_full_width_is_tree_shaped(self):
+        _TREE_CONFIG[0] = SimpleNamespace(budget=BUDGET, tau=0.0)
+        self.assertEqual(tree_spec.tree_query_widths(), frozenset({FULL}))
+        self.assertEqual(tree_spec.tree_batch_width(FULL, 1), FULL)
+        self.assertEqual(tree_spec.tree_batch_width(2 * FULL, 2), FULL)
+        self.assertIsNone(tree_spec.tree_batch_width(17, 1))
+        self.assertIsNone(tree_spec.tree_batch_width(34, 2))
+        self.assertIsNone(tree_spec.tree_verify_shape(34))
+        self.assertFalse(tree_spec.is_tree_verification_capture_shape(17, 1))
+        self.assertFalse(tree_spec.seq_lens_are_tree_query(torch.tensor([17]), 1))
+        self.assertTrue(tree_spec.seq_lens_are_tree_query(torch.tensor([FULL]), 1))
+
+    def test_tau_without_captured_gears_keeps_the_full_width(self):
+        self.assertEqual(tree_spec.tree_query_widths(), frozenset({FULL}))
+        self.assertIsNone(tree_spec.tree_batch_width(17, 1))
+
+    def test_registered_widths_are_pinned_and_always_include_the_full_width(self):
+        tree_spec.register_tree_query_widths([16, 17, 33, 49])
+        self.assertEqual(tree_spec.tree_query_widths(), frozenset({16, 17, 33, 49, FULL}))
+
+    def test_narrowed_batches_resolve_to_their_gear(self):
+        tree_spec.register_tree_query_widths([FULL, 49, 33, 17, 16])
+        for width in (16, 17, 33, 49, FULL):
+            self.assertEqual(tree_spec.tree_batch_width(width, 1), width)
+            self.assertEqual(tree_spec.tree_verify_shape(2 * width), (2, width))
+            self.assertTrue(tree_spec.is_tree_verification_capture_shape(width, 1))
+            self.assertTrue(tree_spec.seq_lens_are_tree_query(torch.tensor([width]), 1))
+        self.assertEqual(tree_spec.tree_batch_width(34, 2), 17)
+        self.assertIsNone(tree_spec.tree_batch_width(18, 1))
+        self.assertIsNone(tree_spec.tree_batch_width(33, 2))
+        self.assertIsNone(tree_spec.tree_batch_width(0, 1))
+        self.assertIsNone(tree_spec.tree_batch_width(17, 0))
+        self.assertFalse(tree_spec.seq_lens_are_tree_query(torch.tensor([17, 18]), 2))
+        self.assertTrue(tree_spec.seq_lens_are_tree_query(torch.tensor([17, 33]), 2))
+
+    def test_no_tree_config_shapes_nothing(self):
+        _TREE_CONFIG[0] = None
+        self.assertEqual(tree_spec.tree_query_widths(), frozenset())
+        self.assertIsNone(tree_spec.tree_batch_width(FULL, 1))
 
 
 if __name__ == "__main__":
