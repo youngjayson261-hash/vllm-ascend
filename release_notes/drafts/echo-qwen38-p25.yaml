@@ -1,0 +1,6 @@
+# No PR number assigned; move to a numbered fragment when opening a PR.
+entries:
+  - category: feature
+    text: Added an experimental standalone ACLGraph for tree budget selection with binding checks and eager fallback; P19 mask caching is excluded.
+  - category: feature
+    text: Added guarded Qwen3.8 DFlash2 TP2 tree decoding and bounded FULL decode capture/dispatch for capacities 1, 9, 17, 25 and 33.
