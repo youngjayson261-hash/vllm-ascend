@@ -274,11 +274,12 @@ def _wrap(fn, name, after=None):
     return wrapper
 
 
-def _patch_method(cls, attr, name, after=None):
+def _patch_method(cls, attr, name, after=None, static=False):
     fn = getattr(cls, attr, None)
     if fn is None or getattr(fn, "_dv_timing_name", None) is not None:
         return False
-    setattr(cls, attr, _wrap(fn, name, after=after))
+    wrapped = _wrap(fn, name, after=after)
+    setattr(cls, attr, staticmethod(wrapped) if static else wrapped)
     return True
 
 
@@ -389,10 +390,56 @@ def _p_tree_mamba(m):
     _patch_module_attr(m, "build_attn_metadata", "build_attn_metadata")
 
 
+def _cb_generic(r, a, kw):
+    if _cur is not None:
+        _cur.extra["n_gdn_generic"] = _cur.extra.get("n_gdn_generic", 0) + 1
+
+
+def _cb_refresh_full(r, a, kw):
+    if _cur is not None:
+        _cur.extra["n_gdn_refresh"] = _cur.extra.get("n_gdn_refresh", 0) + 1
+
+
+def _cb_page_batch(r, a, kw):
+    if _cur is not None:
+        _cur.extra["n_page_batch"] = _cur.extra.get("n_page_batch", 0) + (1 if r else 0)
+
+
 def _p_gdn_builder(m):
     _patch_method(m.AscendGDNHostMetadataBuilder, "build", "gdn_build")
     _patch_method(m.AscendGDNHostMetadataBuilder, "try_refresh_tree_group", "gdn_refresh")
     _patch_method(m.AscendGDNHostMetadataBuilder, "select_full_tree_inputs", "gdn_select_inputs")
+    # Fine-grained tree-row metadata: the parent build is the generic
+    # from-scratch path; the refresh path rewrites the cached descriptor.
+    _patch_method(m.AscendGDNAttentionMetadataBuilder, "build", "gdn_build_generic", after=_cb_generic)
+    _patch_method(
+        m.AscendGDNHostMetadataBuilder,
+        "_refresh_full_tree_metadata",
+        "gdn_refresh_full",
+        after=_cb_refresh_full,
+    )
+    _patch_method(m.AscendGDNHostMetadataBuilder, "_finalize_metadata", "gdn_finalize")
+    _patch_method(m.AscendGDNHostMetadataBuilder, "_prepare_conv_indices", "prep_conv_idx", static=True)
+    _patch_module_attr(m, "mamba_get_block_table_tensor", "mamba_block_table")
+
+
+def _p_tree_pages(m):
+    _patch_method(m.GDNTreePageBatch, "add", "page_add", after=_cb_page_batch)
+    _patch_method(m.GDNTreePageBatch, "finish", "page_finish")
+    _patch_method(m.GDNTreePagePointers, "refresh", "page_refresh")
+
+
+def _p_tree_topology(m):
+    _patch_module_attr(m, "build_gdn_tree_state_and_conv_indices", "topo_fused_kernel")
+
+
+def _p_shared_metadata(m):
+    _patch_method(m.SharedGDNTreeMetadata, "create", "shared_create")
+    _patch_method(m.SharedGDNTreeMetadata, "bind_init_state_indices", "bind_init_state")
+    _patch_method(m.SharedGDNTreeMetadata, "bind_plan", "bind_plan")
+    # Names imported into this module by the chain (non-fused) topology path.
+    _patch_module_attr(m, "compute_tree_conv_rows", "topo_conv_rows")
+    _patch_module_attr(m, "compute_tree_prefix_source", "topo_prefix_src")
 
 
 def _p_aclgraph(m):
@@ -430,6 +477,9 @@ _TARGETS = {
     "vllm_ascend.worker.v2.model_runner": _p_npu_model_runner,
     "vllm_ascend.worker.v2.model_states.tree_mamba_hybrid": _p_tree_mamba,
     "vllm_ascend.ops.gdn_attn_builder": _p_gdn_builder,
+    "vllm_ascend.ops.triton.spec_decode.tree.gdn_tree_pages": _p_tree_pages,
+    "vllm_ascend.ops.triton.spec_decode.tree.gdn_tree_topology": _p_tree_topology,
+    "vllm_ascend.worker.v2.spec_decode.tree.shared_metadata": _p_shared_metadata,
     "vllm_ascend.worker.v2.aclgraph_utils": _p_aclgraph,
     "vllm_ascend.worker.v2.spec_decode.tree.speculator": _p_speculator,
     "vllm_ascend.worker.v2.spec_decode.tree.rejection_sampler": _p_rejection,
