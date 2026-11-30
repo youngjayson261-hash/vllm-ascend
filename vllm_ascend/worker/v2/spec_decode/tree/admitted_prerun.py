@@ -128,7 +128,7 @@ class PrerunStats:
         )
 
 
-def _values_equal(a: Any, b: Any) -> bool:
+def values_equal(a: Any, b: Any) -> bool:
     if a is b:
         return True
     if a is None or b is None:
@@ -138,9 +138,9 @@ def _values_equal(a: Any, b: Any) -> bool:
     if torch.is_tensor(a) and torch.is_tensor(b):
         return a.dtype == b.dtype and a.shape == b.shape and bool(torch.equal(a, b))
     if isinstance(a, tuple) and isinstance(b, tuple):
-        return len(a) == len(b) and all(_values_equal(x, y) for x, y in zip(a, b, strict=True))
+        return len(a) == len(b) and all(values_equal(x, y) for x, y in zip(a, b, strict=True))
     if isinstance(a, list) and isinstance(b, list):
-        return len(a) == len(b) and all(_values_equal(x, y) for x, y in zip(a, b, strict=True))
+        return len(a) == len(b) and all(values_equal(x, y) for x, y in zip(a, b, strict=True))
     try:
         return bool(a == b)
     except Exception:  # pragma: no cover - exotic field types
@@ -149,4 +149,4 @@ def _values_equal(a: Any, b: Any) -> bool:
 
 def compare_input_batches(a: Any, b: Any) -> list[str]:
     """Names of the dataclass fields whose values differ between ``a`` and ``b``."""
-    return [f.name for f in fields(a) if not _values_equal(getattr(a, f.name), getattr(b, f.name))]
+    return [f.name for f in fields(a) if not values_equal(getattr(a, f.name), getattr(b, f.name))]

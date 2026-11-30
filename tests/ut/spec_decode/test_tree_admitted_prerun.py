@@ -236,6 +236,20 @@ class CompareInputBatchesTest(unittest.TestCase):
         b.cu = (0, torch.ones(1))
         self.assertEqual(prerun.compare_input_batches(a, b), ["cu"])
 
+    def test_values_equal_handles_tuple_block_tables(self):
+        z32, o32 = torch.zeros(2, 3, dtype=torch.int32), torch.ones(2, 3, dtype=torch.int32)
+        a = (z32, o32)
+        self.assertTrue(prerun.values_equal(a, (z32.clone(), o32.clone())))
+        self.assertFalse(prerun.values_equal(a, (z32, z32)))
+        self.assertFalse(prerun.values_equal(a, (z32,)))
+        self.assertFalse(prerun.values_equal(a, (z32.to(torch.int64), o32)))
+        self.assertTrue(prerun.values_equal(a, a))
+        self.assertFalse(prerun.values_equal(None, a))
+        self.assertFalse(prerun.values_equal(a, None))
+        self.assertTrue(prerun.values_equal(None, None))
+        self.assertTrue(prerun.values_equal(z32, z32.clone()))
+        self.assertFalse(prerun.values_equal(z32, (z32,)))
+
     def test_uncomparable_values_never_match(self):
         @dataclass
         class _Odd:

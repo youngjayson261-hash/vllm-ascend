@@ -143,6 +143,7 @@ from vllm_ascend.worker.v2.spec_decode.tree.admitted_prerun import (
     compare_input_batches,
     predict_descriptor,
     prerun_enabled,
+    values_equal,
     verify_prerun_enabled,
 )
 from vllm_ascend.worker.v2.spec_decode.tree.admitted_width import (
@@ -1215,9 +1216,12 @@ class NPUModelRunner(GPUModelRunner):
         ref = self._prepare_inputs_impl(step.narrowed, step.narrow_batch_req_state, step.narrow_desc)
         block_tables, slot_mappings = self._prepare_attn_impl(ref)
         diffs = compare_input_batches(step.narrow_input_batch, ref)
-        if step.narrow_block_tables is not None and not torch.equal(step.narrow_block_tables, block_tables):
+        # ``block_tables`` is a tuple of tensors (one per KV cache group), so the
+        # comparison recurses; the identity short circuit keeps same-object
+        # results free of device reads.
+        if not values_equal(step.narrow_block_tables, block_tables):
             diffs.append("block_tables")
-        if not torch.equal(step.narrow_slot_mappings, slot_mappings):
+        if not values_equal(step.narrow_slot_mappings, slot_mappings):
             diffs.append("slot_mappings")
         if diffs:
             self._prerun_stats.verify_fail += 1
