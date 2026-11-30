@@ -9,7 +9,8 @@ from pathlib import Path
 
 ROOT = Path('/workspace/dv-gear-prose-20261130-a1')
 SRC_CASE = ROOT / 'cases/dv-gear-prose-timing2'
-MANIFESTS = {'source-dv-a6': 'source-dv-a6-manifest.json', 'source-dv-a7': 'source-dv-a7-manifest.json'}
+MANIFESTS = {'source-dv-a6': 'source-dv-a6-manifest.json', 'source-dv-a7': 'source-dv-a7-manifest.json',
+           'source-dv-a8': 'source-dv-a8-manifest.json'}
 
 def sha(p):
     return hashlib.sha256(Path(p).read_bytes()).hexdigest()
@@ -36,6 +37,8 @@ if name.startswith('prof-'):
     spec['engine']['profiler_config'] = {'profiler': 'torch', 'torch_profiler_dir': str(CASE / 'torch-profiler')}
 files = {k: v for k, v in spec['files'].items() if k not in ('selection.json', 'diagnostics/run_case.py')}
 files['diagnostics/run_case_v2.py'] = sha(ROOT / 'diagnostics/run_case_v2.py')
+if 'diagnostics/dv_timing.py' in files:
+    files['diagnostics/dv_timing.py'] = sha(ROOT / 'diagnostics/dv_timing.py')
 files[selection] = sha(ROOT / selection)
 spec['files'] = dict(sorted(files.items()))
 CASE.mkdir()
