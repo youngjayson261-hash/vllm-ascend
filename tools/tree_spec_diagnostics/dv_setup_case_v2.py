@@ -13,7 +13,8 @@ MANIFESTS = {'source-dv-a6': 'source-dv-a6-manifest.json', 'source-dv-a7': 'sour
            'source-dv-a8': 'source-dv-a8-manifest.json', 'source-dv-a9': 'source-dv-a9-manifest.json', 'source-dv-a10': 'source-dv-a10-manifest.json',
             'source-dv-a11': 'source-dv-a11-manifest.json',
             'source-dv-a12': 'source-dv-a12-manifest.json',
-            'source-dv-a13': 'source-dv-a13-manifest.json'}
+            'source-dv-a13': 'source-dv-a13-manifest.json',
+            'source-dv-a14': 'source-dv-a14-manifest.json'}
 
 def sha(p):
     return hashlib.sha256(Path(p).read_bytes()).hexdigest()
