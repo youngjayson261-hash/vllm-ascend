@@ -1072,6 +1072,12 @@ class NPUModelRunner(GPUModelRunner):
         spec.attn_groups = self.attn_groups
         spec.kv_cache_config = self.kv_cache_config
         spec.cg_mode = desc.cg_mode
+        # The step's hooks only hand these results out to a call on exactly
+        # the inputs they were built with.
+        spec.input_batch = input_batch
+        spec.block_tables = block_tables
+        spec.slot_mappings = slot_mappings
+        spec.desc = desc
         budget = self.tree_shape.draft_node_budget
         gears = getattr(self.cudagraph_manager, "admitted_gears", ())
         if getattr(state, "_align_mode", False):
@@ -1164,9 +1170,11 @@ class NPUModelRunner(GPUModelRunner):
         snapshot = spec.snapshot
         if spec.preprocess_done and not spec.preprocess_consumed and "mamba_state_idx" in snapshot:
             state = self.model_state
+            # Indexed assignment: indexing with a tensor yields a copy, so a
+            # ``copy_`` into it would leave the slots advanced.
             idx = spec.input_batch.idx_mapping[: spec.input_batch.num_reqs]
-            state._mamba_state_idx_gpu[idx].copy_(snapshot["mamba_state_idx"])
-            state.num_accepted_tokens_gpu[idx].copy_(snapshot["num_accepted"])
+            state._mamba_state_idx_gpu[idx] = snapshot["mamba_state_idx"]
+            state.num_accepted_tokens_gpu[idx] = snapshot["num_accepted"]
         if restore_inputs and spec.derived:
             self.input_buffers.seq_lens.copy_(snapshot["seq_lens"])
             self.input_buffers.query_start_loc.copy_(snapshot["query_start_loc"])
@@ -1239,8 +1247,10 @@ class NPUModelRunner(GPUModelRunner):
                 a["ubatch_idx"],
                 a["model_specific_attn_metadata"],
             ):
+                self._prerun_stats.state_reused += 1
                 state.attn_metadata = spec.prepared_attn
                 return spec.prepared_attn
+            self._prerun_stats.state_drop += 1
             self._discard_speculative(step, restore_inputs=False)
             return method(state, *args, **kwargs)
 

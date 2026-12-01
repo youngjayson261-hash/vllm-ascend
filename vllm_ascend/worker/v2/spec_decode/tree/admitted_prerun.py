@@ -296,6 +296,10 @@ class PrerunStats:
         self.spec_hit = 0
         self.spec_miss = 0
         self.spec_abort = 0
+        # Steps whose regular path handed out the prepared state instead of
+        # building it again, and steps where it was dropped at that point.
+        self.state_reused = 0
+        self.state_drop = 0
 
     def summary(self) -> str:
         return (
@@ -304,7 +308,8 @@ class PrerunStats:
             f"slot_reused={self.slot_reused} slot_restored={self.slot_restored} "
             f"fallback={self.fallback} verify_fail={self.verify_fail} "
             f"spec_attempt={self.spec_attempt} spec_hit={self.spec_hit} "
-            f"spec_miss={self.spec_miss} spec_abort={self.spec_abort}"
+            f"spec_miss={self.spec_miss} spec_abort={self.spec_abort} "
+            f"state_reused={self.state_reused} state_drop={self.state_drop}"
         )
 
 
