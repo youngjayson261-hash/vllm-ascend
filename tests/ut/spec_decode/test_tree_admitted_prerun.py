@@ -2,9 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """CPU checks for the host side of the verification step's capacity pre-run."""
 
-import functools
 import importlib.util
-import inspect
 import sys
 import unittest
 from dataclasses import dataclass, field
@@ -520,133 +518,6 @@ class CompareInputBatchesTest(unittest.TestCase):
         self.assertEqual(prerun.compare_input_batches(_Odd(_Odd(1)), _Odd(_Odd(1))), ["x"])
         same = _Odd(1)
         self.assertEqual(prerun.compare_input_batches(_Odd(same), _Odd(same)), [])
-
-
-class BindArgumentsTest(unittest.TestCase):
-    """``bind_arguments`` is ``inspect.signature().bind()`` with the defaults applied."""
-
-    class _State:
-        def prepare_attn(
-            self,
-            input_batch,
-            cudagraph_mode,
-            block_tables,
-            slot_mappings,
-            attn_groups,
-            kv_cache_config,
-            for_capture=False,
-            ubatch_idx=0,
-            *,
-            model_specific=None,
-        ):
-            return input_batch
-
-        def preprocess_state(self, input_batch, block_tables, kv_cache_config, num_computed_tokens):
-            return input_batch
-
-        def generic(self, *args, **kwargs):
-            return args
-
-    @staticmethod
-    def _reference(method, *args, **kwargs):
-        bound = inspect.signature(method).bind(*args, **kwargs)
-        bound.apply_defaults()
-        return dict(bound.arguments)
-
-    def test_positional_keyword_and_default_calls_match_inspect(self):
-        method = self._State.prepare_attn
-        state, ib, mode, bt, slot, groups, kv = object(), object(), "FULL", (object(),), object(), [], object()
-        calls = [
-            ((state, ib, mode, bt, slot, groups, kv), {}),
-            ((state, ib, mode, bt, slot, groups, kv), {"for_capture": False}),
-            ((state, ib, mode, bt, slot, groups, kv, False, 0), {"model_specific": None}),
-            (
-                (state,),
-                dict(
-                    input_batch=ib,
-                    cudagraph_mode=mode,
-                    block_tables=bt,
-                    slot_mappings=slot,
-                    attn_groups=groups,
-                    kv_cache_config=kv,
-                ),
-            ),
-            (
-                (state,),
-                dict(
-                    input_batch=ib,
-                    cudagraph_mode=mode,
-                    block_tables=bt,
-                    slot_mappings=slot,
-                    attn_groups=groups,
-                    kv_cache_config=kv,
-                    model_specific={},
-                ),
-            ),
-        ]
-        for args, kwargs in calls:
-            with self.subTest(n_args=len(args), kwargs=sorted(kwargs)):
-                self.assertEqual(prerun.bind_arguments(method, args, kwargs), self._reference(method, *args, **kwargs))
-        pre = self._State.preprocess_state
-        self.assertEqual(
-            prerun.bind_arguments(pre, (state, ib, bt, kv, 7), {}), self._reference(pre, state, ib, bt, kv, 7)
-        )
-
-    def test_a_call_the_signature_rejects_raises_like_inspect(self):
-        method = self._State.prepare_attn
-        state = object()
-        bad = [
-            ((state, object()), {}),  # a required argument is missing
-            (
-                (state,),
-                dict(
-                    input_batch=1,
-                    cudagraph_mode=2,
-                    block_tables=3,
-                    slot_mappings=4,
-                    attn_groups=5,
-                    kv_cache_config=6,
-                    other=7,
-                ),
-            ),
-            ((state,) + (object(),) * 10, {}),  # too many positional arguments
-            ((state, 1, 2, 3, 4, 5, 6), {"input_batch": 1}),  # given twice
-        ]
-        for args, kwargs in bad:
-            with self.subTest(n_args=len(args), kwargs=sorted(kwargs)):
-                with self.assertRaises(TypeError):
-                    inspect.signature(method).bind(*args, **kwargs)
-                with self.assertRaises(TypeError):
-                    prerun.bind_arguments(method, args, kwargs)
-
-    def test_a_var_keyword_signature_goes_through_inspect(self):
-        method = self._State.generic
-        self.assertEqual(prerun.bind_arguments(method, (1, 2), {"a": 3}), self._reference(method, 1, 2, a=3))
-
-    def test_a_wrapped_method_binds_like_the_wrapped_one(self):
-        original = self._State.prepare_attn
-
-        @functools.wraps(original)
-        def wrapper(*args, **kwargs):
-            return original(*args, **kwargs)
-
-        state, ib, mode, bt, slot, groups, kv = object(), object(), "FULL", (object(),), object(), [], object()
-        self.assertEqual(
-            prerun.bind_arguments(wrapper, (state, ib, mode, bt, slot, groups, kv), {"for_capture": False}),
-            self._reference(original, state, ib, mode, bt, slot, groups, kv, for_capture=False),
-        )
-
-    def test_the_signature_is_resolved_once_per_function(self):
-        class _Once:
-            def m(self, a, b=2):
-                return a
-
-        prerun._SIGNATURES.pop(_Once.m, None)
-        self.assertEqual(prerun.bind_arguments(_Once.m, (None, 1), {}), {"self": None, "a": 1, "b": 2})
-        signature, names, defaults, required = prerun._SIGNATURES[_Once.m]
-        # A later call must reuse the entry, not resolve the signature again.
-        prerun._SIGNATURES[_Once.m] = (signature, names, {**defaults, "b": 5}, required)
-        self.assertEqual(prerun.bind_arguments(_Once.m, (None, 1), {}), {"self": None, "a": 1, "b": 5})
 
 
 if __name__ == "__main__":

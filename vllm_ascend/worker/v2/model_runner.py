@@ -143,7 +143,6 @@ from vllm_ascend.worker.v2.spec_decode.tree.admitted_prerun import (
     PrerunStep,
     SpeculationAborted,
     SpeculativeState,
-    bind_arguments,
     capacity_slot_prefix,
     compare_attn_metadata,
     compare_input_batches,
@@ -1227,14 +1226,17 @@ class NPUModelRunner(GPUModelRunner):
             spec = step.spec if step is not None else None
             if spec is None:
                 return method(state, *args, **kwargs)
+            bound = None
             try:
-                a = bind_arguments(method, (state, *args), kwargs)
+                bound = inspect.signature(method).bind(state, *args, **kwargs)
+                bound.apply_defaults()
+                a = bound.arguments
             except (TypeError, ValueError):
-                a = None
-            if a is not None and name == "preprocess_state":
+                bound = None
+            if bound is not None and name == "preprocess_state":
                 if spec.consume_preprocess(a["input_batch"], a["block_tables"], a["kv_cache_config"]):
                     return None
-            elif a is not None and spec.consume_prepare_attn(
+            elif bound is not None and spec.consume_prepare_attn(
                 a["input_batch"],
                 a["cudagraph_mode"],
                 a["block_tables"],
