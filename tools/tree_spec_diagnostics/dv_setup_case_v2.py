@@ -2,7 +2,7 @@
 """Create a fresh v2 case directory (run inside the container).
 
 usage: dv_setup_case_v2.py NAME POLICY TAU DEVICES SELECTION [SOURCE]
-POLICY: baseline (TAU must be 0) | tau010/tau015/tau020/tau025 | dump (full-tree dump, TAU tiny)
+POLICY: baseline (TAU must be 0) | tau010/tau015/tau020/tau025 | tau0001 (tau=1e-3, link-overhead probe) | dump (full-tree dump, TAU tiny)
 """
 import hashlib, json, shutil, sys
 from pathlib import Path
@@ -18,7 +18,7 @@ def sha(p):
 
 name, policy, tau, devices, selection = sys.argv[1:6]
 source = sys.argv[6] if len(sys.argv) > 6 else 'source-dv-a6'
-assert policy in ('baseline', 'tau010', 'tau015', 'tau020', 'tau025', 'dump')
+assert policy in ('baseline', 'tau010', 'tau015', 'tau020', 'tau025', 'tau0001', 'dump')
 assert devices in ('2,7', '4,5')
 assert source in MANIFESTS, source
 CASE = ROOT / 'cases' / name

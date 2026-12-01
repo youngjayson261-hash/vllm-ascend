@@ -37,7 +37,7 @@ def main():
     spec = json.loads(launch.read_bytes())
     assert root.name == 'dv-gear-prose-20261130-a1'
     assert spec['devices'] in ('2,7', '4,5')
-    assert spec['policy'] in ('baseline','fixed','tau010','tau015','tau020','tau025','dump')
+    assert spec['policy'] in ('baseline','fixed','tau010','tau015','tau020','tau025','tau0001','dump')
     assert spec.get('runner', 'v2') == 'v2'
     assert spec['engine']['tensor_parallel_size'] == 2 and spec['engine']['max_num_seqs'] == 1
     tree = spec['engine']['additional_config']['tree_spec_config']
@@ -48,7 +48,11 @@ def main():
     assert (spec['policy'] == 'baseline') == (tree['tau'] == 0)
     assert (spec['policy'] == 'dump') == (0 < tree['tau'] < 1e-6)
     if spec['policy'].startswith('tau'):
-        assert abs(tree['tau'] - int(spec['policy'][3:]) / 100) < 1e-9
+        # tau010/tau015/tau020/tau025 are percentages; tau0001 (tau=1e-3) is the
+        # link-overhead probe: almost nothing is pruned, so the delta against the
+        # baseline isolates the cost of the tau chain (scores, readback, gears).
+        scale = 1000 if spec['policy'] == 'tau0001' else 100
+        assert abs(tree['tau'] - int(spec['policy'][3:]) / scale) < 1e-9
     assert spec['engine']['compilation_config']['cudagraph_capture_sizes'] == [1,17,33,49,65]
     assert not spec['engine']['enable_prefix_caching'] and not spec['engine']['async_scheduling']
     assert (case/'RUN_ONCE').is_file() and (case/'preclaim-readiness.json').is_file()
