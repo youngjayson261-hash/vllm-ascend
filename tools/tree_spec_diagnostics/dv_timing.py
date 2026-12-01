@@ -586,6 +586,9 @@ def _p_npu_model_runner(m):
     _patch_method(m.NPUModelRunner, "_prerun_narrow", "prerun_narrow")
     _patch_method(m.NPUModelRunner, "_derive_narrowed_inputs", "prerun_derive")
     _patch_method(m.NPUModelRunner, "_verify_prerun", "prerun_verify")
+    # Speculative preparation for the predicted width while k is in flight.
+    _patch_method(m.NPUModelRunner, "_maybe_speculate", "prerun_speculate")
+    _patch_method(m.NPUModelRunner, "_prerun_state", "prerun_state")
     _patch_method(m.NPUModelRunner, "postprocess_sampled", "postprocess_sampled")
     _patch_method(m.NPUModelRunner, "postprocess_num_computed_tokens", "postprocess_num_computed")
 

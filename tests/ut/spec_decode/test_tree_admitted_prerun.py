@@ -63,14 +63,18 @@ class _RecordingManager:
 
 class EnvSwitchesTest(unittest.TestCase):
     def setUp(self):
-        self._saved = {k: v for k, v in __import__("os").environ.items() if k in (prerun.PRERUN_ENV, prerun.VERIFY_ENV)}
+        self._saved = {
+            k: v
+            for k, v in __import__("os").environ.items()
+            if k in (prerun.PRERUN_ENV, prerun.VERIFY_ENV, prerun.SPEC_ENV)
+        }
         for k in self._saved:
             del __import__("os").environ[k]
 
     def tearDown(self):
         import os
 
-        for k in (prerun.PRERUN_ENV, prerun.VERIFY_ENV):
+        for k in (prerun.PRERUN_ENV, prerun.VERIFY_ENV, prerun.SPEC_ENV):
             os.environ.pop(k, None)
         os.environ.update(self._saved)
 
@@ -87,6 +91,27 @@ class EnvSwitchesTest(unittest.TestCase):
         self.assertFalse(prerun.verify_prerun_enabled())
         __import__("os").environ[prerun.VERIFY_ENV] = "1"
         self.assertTrue(prerun.verify_prerun_enabled())
+
+    def test_speculation_is_on_by_default_and_off_only_for_zero(self):
+        self.assertTrue(prerun.speculation_enabled())
+        __import__("os").environ[prerun.SPEC_ENV] = "0"
+        self.assertFalse(prerun.speculation_enabled())
+        __import__("os").environ[prerun.SPEC_ENV] = "no"
+        self.assertTrue(prerun.speculation_enabled())
+
+
+class PredictWidthTest(unittest.TestCase):
+    def test_a_capacity_step_predicts_the_capacity(self):
+        self.assertIsNone(prerun.predict_width(None, (17, 33)))
+        self.assertIsNone(prerun.predict_width(None, ()))
+
+    def test_any_other_step_predicts_the_narrowest_gear(self):
+        self.assertEqual(prerun.predict_width(17, (17, 33)), 17)
+        self.assertEqual(prerun.predict_width(33, (33, 17)), 17)
+        self.assertEqual(prerun.predict_width(17, (33,)), 33)
+
+    def test_no_gear_means_no_prediction(self):
+        self.assertIsNone(prerun.predict_width(17, ()))
 
 
 class PredictDescriptorTest(unittest.TestCase):
@@ -175,6 +200,10 @@ class PrerunStatsTest(unittest.TestCase):
         stats.slot_reused = 1
         stats.fallback = 0
         stats.verify_fail = 0
+        stats.spec_attempt = 4
+        stats.spec_hit = 2
+        stats.spec_miss = 1
+        stats.spec_abort = 1
         summary = stats.summary()
         for name in (
             "prologue",
@@ -185,8 +214,140 @@ class PrerunStatsTest(unittest.TestCase):
             "slot_reused",
             "fallback",
             "verify_fail",
+            "spec_attempt",
+            "spec_hit",
+            "spec_miss",
+            "spec_abort",
         ):
             self.assertIn(f"{name}={getattr(stats, name)}", summary)
+        # Every counter of the stats class appears in its summary.
+        for name, value in vars(stats).items():
+            self.assertIn(f"{name}={value}", summary)
+
+
+class SpeculativeStateTest(unittest.TestCase):
+    def _inputs(self):
+        return {name: object() for name in ("ib", "bt", "slot", "groups", "kv")}
+
+    def _call_prepare(self, spec, inputs, **overrides):
+        args = dict(
+            input_batch=inputs["ib"],
+            cudagraph_mode=_Mode.FULL,
+            block_tables=inputs["bt"],
+            slot_mappings=inputs["slot"],
+            attn_groups=inputs["groups"],
+            kv_cache_config=inputs["kv"],
+            for_capture=False,
+            ubatch_idx=0,
+            model_specific_attn_metadata=None,
+        )
+        args.update(overrides)
+        return spec.consume_prepare_attn(**args)
+
+    def test_preprocess_is_consumed_once_for_the_same_inputs(self):
+        inputs = self._inputs()
+        spec = prerun.SpeculativeState(
+            17, object(), inputs["ib"], inputs["bt"], inputs["slot"], kv_cache_config=inputs["kv"]
+        )
+        self.assertFalse(spec.consume_preprocess(inputs["ib"], inputs["bt"], inputs["kv"]))
+        spec.preprocess_done = True
+        self.assertTrue(spec.consume_preprocess(inputs["ib"], inputs["bt"], inputs["kv"]))
+        self.assertFalse(spec.consume_preprocess(inputs["ib"], inputs["bt"], inputs["kv"]))
+
+    def test_preprocess_for_other_inputs_is_not_consumed(self):
+        inputs = self._inputs()
+        spec = prerun.SpeculativeState(
+            17, object(), inputs["ib"], inputs["bt"], inputs["slot"], kv_cache_config=inputs["kv"]
+        )
+        spec.preprocess_done = True
+        other = object()
+        self.assertFalse(spec.consume_preprocess(other, inputs["bt"], inputs["kv"]))
+        self.assertFalse(spec.consume_preprocess(inputs["ib"], other, inputs["kv"]))
+        self.assertFalse(spec.consume_preprocess(inputs["ib"], inputs["bt"], other))
+        self.assertFalse(spec.preprocess_consumed)
+
+    def test_prepare_attn_hands_out_the_prepared_metadata_once_everything_matches(self):
+        inputs = self._inputs()
+        spec = prerun.SpeculativeState(
+            17,
+            object(),
+            inputs["ib"],
+            inputs["bt"],
+            inputs["slot"],
+            attn_groups=inputs["groups"],
+            kv_cache_config=inputs["kv"],
+            cg_mode=_Mode.FULL,
+        )
+        prepared = object()
+        spec.prepared_attn = prepared
+        self.assertFalse(self._call_prepare(spec, inputs))  # not complete
+        spec.complete = True
+        self.assertFalse(self._call_prepare(spec, inputs))  # preprocess not consumed
+        spec.preprocess_consumed = True
+        self.assertTrue(self._call_prepare(spec, inputs))
+
+    def test_prepare_attn_refuses_any_other_call(self):
+        inputs = self._inputs()
+        spec = prerun.SpeculativeState(
+            17,
+            object(),
+            inputs["ib"],
+            inputs["bt"],
+            inputs["slot"],
+            attn_groups=inputs["groups"],
+            kv_cache_config=inputs["kv"],
+            cg_mode=_Mode.FULL,
+        )
+        spec.prepared_attn = object()
+        spec.complete = True
+        spec.preprocess_consumed = True
+        other = object()
+        for overrides in (
+            {"input_batch": other},
+            {"block_tables": other},
+            {"slot_mappings": other},
+            {"attn_groups": other},
+            {"kv_cache_config": other},
+            {"cudagraph_mode": _Mode.NONE},
+            {"for_capture": True},
+            {"ubatch_idx": 1},
+            {"model_specific_attn_metadata": other},
+        ):
+            self.assertFalse(self._call_prepare(spec, inputs, **overrides), overrides)
+        self.assertTrue(self._call_prepare(spec, inputs))
+
+
+class _Plain:
+    def __init__(self, **attrs):
+        self.__dict__.update(attrs)
+
+
+class CompareAttnMetadataTest(unittest.TestCase):
+    def test_same_object_compares_empty_without_touching_the_device(self):
+        shared = _Plain(x=torch.zeros(2))
+        self.assertEqual(prerun.compare_attn_metadata({"a": shared}, {"a": shared}), [])
+
+    def test_plain_objects_compare_attribute_by_attribute(self):
+        a = {"g": _Plain(n=1, t=torch.arange(3), nested=_Plain(flag=True))}
+        b = {"g": _Plain(n=1, t=torch.arange(3), nested=_Plain(flag=True))}
+        self.assertEqual(prerun.compare_attn_metadata(a, b), [])
+        b["g"].t = torch.tensor([0, 1, 2], dtype=torch.float32)
+        b["g"].nested.flag = False
+        self.assertEqual(prerun.compare_attn_metadata(a, b), ["g.t", "g.nested.flag"])
+
+    def test_plain_objects_of_different_types_or_attrs_differ(self):
+        class _Other(_Plain):
+            pass
+
+        self.assertEqual(prerun.compare_attn_metadata(_Plain(n=1), _Other(n=1)), ["<value>"])
+        self.assertEqual(prerun.compare_attn_metadata({"g": _Plain(n=1)}, {"g": _Plain(m=1)}), ["g"])
+
+    def test_tensors_are_compared_by_value_not_by_attributes(self):
+        a = torch.zeros(2)
+        b = torch.zeros(2)
+        self.assertEqual(prerun.compare_attn_metadata({"t": a}, {"t": b}), [])
+        b[1] = 1
+        self.assertEqual(prerun.compare_attn_metadata({"t": a}, {"t": b}), ["t"])
 
 
 @dataclass
