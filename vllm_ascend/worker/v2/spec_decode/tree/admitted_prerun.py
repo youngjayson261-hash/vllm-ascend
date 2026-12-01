@@ -34,6 +34,7 @@ comparison); the runner hooks live in ``worker/v2/model_runner.py``.
 from __future__ import annotations
 
 import dataclasses
+import inspect
 import os
 from collections.abc import Callable
 from dataclasses import dataclass, field, fields
@@ -148,6 +149,51 @@ def capacity_slot_prefix(step: PrerunStep, input_batch: Any, block_tables: Any) 
     if step.slot_mappings.shape[1] < num_tokens:
         return None
     return step.slot_mappings[:, :num_tokens]
+
+
+# The signature of a model-state method, resolved once per function object.
+_SIGNATURES: dict[Any, tuple[Any, ...]] = {}
+
+
+def bind_arguments(method: Any, args: tuple, kwargs: dict[str, Any]) -> dict[str, Any]:
+    """The arguments of a call, by parameter name, with the defaults applied.
+
+    The same dictionary as ``inspect.signature(method).bind(*args, **kwargs)``
+    followed by ``apply_defaults()``, and the same ``TypeError`` for a call the
+    signature does not accept. The step hooks need it twice per step to tell a
+    call on the prepared inputs from any other call, and ``inspect.signature``
+    is far too slow for a per-step call. The signature is therefore resolved
+    once per function object: the diagnostics wrap the class method after the
+    hooks were installed, so caching by name alone would go stale.
+    """
+    entry = _SIGNATURES.get(method)
+    if entry is None:
+        signature = inspect.signature(method)
+        params = signature.parameters
+        if any(p.kind in (inspect.Parameter.VAR_POSITIONAL, inspect.Parameter.VAR_KEYWORD) for p in params.values()):
+            entry = (signature, None, None, None)
+        else:
+            entry = (
+                signature,
+                tuple(params),
+                {name: p.default for name, p in params.items()},
+                frozenset(name for name, p in params.items() if p.default is inspect.Parameter.empty),
+            )
+        _SIGNATURES[method] = entry
+    signature, names, defaults, required = entry
+    if names is None:
+        bound = signature.bind(*args, **kwargs)
+        bound.apply_defaults()
+        return bound.arguments
+    positional = names[: len(args)]
+    if len(args) > len(names) or any(k not in defaults or k in positional for k in kwargs):
+        raise TypeError(f"{getattr(method, '__name__', method)} does not accept this call")
+    arguments = dict(defaults)
+    arguments.update(zip(positional, args, strict=True))
+    arguments.update(kwargs)
+    if any(arguments[name] is inspect.Parameter.empty for name in required):
+        raise TypeError(f"{getattr(method, '__name__', method)} is missing a required argument")
+    return arguments
 
 
 @dataclass
