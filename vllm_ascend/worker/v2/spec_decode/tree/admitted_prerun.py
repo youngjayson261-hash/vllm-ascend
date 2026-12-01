@@ -131,8 +131,16 @@ def capacity_slot_prefix(step: PrerunStep, input_batch: Any, block_tables: Any) 
     row prefix of the capacity batch over the same requests and block tables,
     so its rows already hold the capacity result and the kernel is skipped.
     ``None`` whenever that does not hold; the caller then recomputes.
+
+    The slot kernel fills every row beyond the batch with the padding id, so
+    a computation for a narrower batch replaces the capacity rows beyond
+    that width. ``narrow_slots_written`` records that; the runner puts the
+    capacity rows back before deriving a wider batch, and until then the
+    prefix is not trusted.
     """
     if not step.derived or step.slot_mappings is None or block_tables is None:
+        return None
+    if step.narrow_slots_written:
         return None
     if block_tables is not step.block_tables:
         return None
@@ -165,6 +173,10 @@ class PrerunStep:
     narrow_block_tables: Any = None
     narrow_slot_mappings: Any = None
     derived: bool = False
+    # The slot mappings of a narrow batch were computed into the persistent
+    # slot buffer: its rows beyond that width now hold the padding id, so the
+    # capacity rows are gone until they are computed again.
+    narrow_slots_written: bool = False
     # The speculative preparation for the predicted width, if any.
     spec: SpeculativeState | None = None
 
@@ -175,6 +187,7 @@ class PrerunStep:
         self.input_batch = None
         self.block_tables = None
         self.slot_mappings = None
+        self.narrow_slots_written = False
 
     def clear_narrow(self) -> None:
         self.narrowed = None
@@ -276,6 +289,7 @@ class PrerunStats:
         self.from_scratch = 0
         self.reused_capacity = 0
         self.slot_reused = 0
+        self.slot_restored = 0
         self.fallback = 0
         self.verify_fail = 0
         self.spec_attempt = 0
@@ -287,7 +301,8 @@ class PrerunStats:
         return (
             f"prologue={self.prologue} capacity={self.capacity} derived={self.derived} "
             f"from_scratch={self.from_scratch} reused_capacity={self.reused_capacity} "
-            f"slot_reused={self.slot_reused} fallback={self.fallback} verify_fail={self.verify_fail} "
+            f"slot_reused={self.slot_reused} slot_restored={self.slot_restored} "
+            f"fallback={self.fallback} verify_fail={self.verify_fail} "
             f"spec_attempt={self.spec_attempt} spec_hit={self.spec_hit} "
             f"spec_miss={self.spec_miss} spec_abort={self.spec_abort}"
         )
@@ -310,6 +325,27 @@ def values_equal(a: Any, b: Any) -> bool:
         return bool(a == b)
     except Exception:  # pragma: no cover - exotic field types
         return False
+
+
+def describe_mismatch(a: Any, b: Any, limit: int = 8) -> str:
+    """Where two tensors differ, for the log: count plus the first entries.
+
+    ``"none"`` when they are equal, ``"<non-tensor>"`` when either side is not
+    a tensor. Reads the device; only meant for the failure path.
+    """
+    if not (torch.is_tensor(a) and torch.is_tensor(b)):
+        return "<non-tensor>"
+    if a.shape != b.shape:
+        return f"shapes {tuple(a.shape)} vs {tuple(b.shape)}"
+    bad = (a != b).nonzero()
+    total = int(bad.shape[0])
+    if total == 0:
+        return "none"
+    head = bad[:limit]
+    idx = tuple(head.unbind(-1))
+    parts = [f"{tuple(i)}: {x} vs {y}" for i, x, y in zip(head.tolist(), a[idx].tolist(), b[idx].tolist(), strict=True)]
+    suffix = f" (+{total - len(parts)} more)" if total > len(parts) else ""
+    return f"{total} differing entries: " + ", ".join(parts) + suffix
 
 
 def compare_input_batches(a: Any, b: Any) -> list[str]:

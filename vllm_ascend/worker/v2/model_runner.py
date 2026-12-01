@@ -146,6 +146,7 @@ from vllm_ascend.worker.v2.spec_decode.tree.admitted_prerun import (
     capacity_slot_prefix,
     compare_attn_metadata,
     compare_input_batches,
+    describe_mismatch,
     predict_descriptor,
     predict_width,
     prerun_enabled,
@@ -1172,6 +1173,17 @@ class NPUModelRunner(GPUModelRunner):
             self.input_buffers.seq_lens_cpu.copy_(snapshot["seq_lens_cpu"])
             if step.input_batch is not None:
                 reuse_cos_sin_prefix(step.input_batch.num_tokens_after_padding)
+            if step.narrow_slots_written and step.input_batch is not None:
+                # The narrow slot computation replaced the capacity rows
+                # beyond its width with the padding id. The caller is about
+                # to prepare another width from the capacity inputs (or to
+                # run at capacity), so the capacity rows have to come back
+                # first; the inputs they are computed from are restored.
+                step.block_tables, step.slot_mappings = self._prepare_attn_impl(
+                    step.input_batch, block_tables=step.block_tables
+                )
+                step.narrow_slots_written = False
+                self._prerun_stats.slot_restored += 1
         spec.prepared_attn = None
         spec.complete = False
         if spec.derived:
@@ -1348,6 +1360,9 @@ class NPUModelRunner(GPUModelRunner):
             slot_mappings = capacity_slot_prefix(step, ib, block_tables)
             if slot_mappings is None:
                 block_tables, slot_mappings = self._prepare_attn_impl(ib, block_tables=block_tables)
+                # The kernel padded every row beyond this width: the capacity
+                # rows are gone until they are computed again.
+                step.narrow_slots_written = True
             else:
                 self._prerun_stats.slot_reused += 1
             step.narrowed = narrowed
@@ -1526,26 +1541,44 @@ class NPUModelRunner(GPUModelRunner):
 
     def _verify_prerun(self, step: PrerunStep) -> None:
         """Recompute the derived batch the regular way and compare every field."""
-        # Both slot mappings live in the same persistent buffer: keep a copy of
-        # the derived one before the recomputation overwrites it.
-        derived_slot_mappings = step.narrow_slot_mappings
-        if torch.is_tensor(derived_slot_mappings):
-            derived_slot_mappings = derived_slot_mappings.clone()
         ref = self._prepare_inputs_impl(step.narrowed, step.narrow_batch_req_state, step.narrow_desc)
-        block_tables, slot_mappings = self._prepare_attn_impl(ref)
+        # The recomputation goes to a scratch buffer: the derived slot mappings
+        # are a view of the capacity rows of the persistent one, and the slot
+        # kernel pads every row beyond the batch it is given.
+        scratch = self._verify_slot_scratch()
+        block_tables, slot_mappings = self._prepare_attn_impl(ref, slot_out=scratch)
         diffs = compare_input_batches(step.narrow_input_batch, ref)
         # ``block_tables`` is a tuple of tensors (one per KV cache group), so the
         # comparison recurses; the identity short circuit keeps same-object
         # results free of device reads.
         if not values_equal(step.narrow_block_tables, block_tables):
             diffs.append("block_tables")
-        if not values_equal(derived_slot_mappings, slot_mappings):
+        if not values_equal(step.narrow_slot_mappings, slot_mappings):
             diffs.append("slot_mappings")
+            logger.error(
+                "tau prerun: slot mapping differences: %s",
+                describe_mismatch(step.narrow_slot_mappings, slot_mappings),
+            )
         if diffs:
             self._prerun_stats.verify_fail += 1
-            logger.error("tau prerun: derived batch differs from the regular one in %s", diffs)
+            logger.error(
+                "tau prerun: derived batch differs from the regular one in %s (rows=%d, narrow_slots_written=%s)",
+                diffs,
+                step.narrow_input_batch.num_tokens_after_padding,
+                step.narrow_slots_written,
+            )
             raise RuntimeError(f"tau prerun verification failed: {diffs}")
         logger.info("tau prerun: derived batch verified against the regular one")
+
+    def _verify_slot_scratch(self):
+        """A slot buffer for ``DV_VERIFY_PRERUN`` recomputations, never replayed."""
+        scratch = getattr(self, "_verify_slot_buffer", None)
+        persistent = self.block_tables.slot_mappings
+        if scratch is None or scratch.shape != persistent.shape:
+            self._verify_slot_buffer = scratch = torch.zeros(
+                persistent.shape, dtype=persistent.dtype, device=persistent.device
+            )
+        return scratch
 
     def _maybe_send_draft_kv(self, scheduler_output: SchedulerOutput) -> None:
         """Write draft KV on P, then let D pull the exact allocated cache pages."""
@@ -2024,8 +2057,13 @@ class NPUModelRunner(GPUModelRunner):
                 return step.block_tables, step.slot_mappings
         return self._prepare_attn_impl(input_batch)
 
-    def _prepare_attn_impl(self, input_batch, block_tables=None):
-        """Use unique kv_cache_positions for tree spec KV mapping; RoPE stays on positions."""
+    def _prepare_attn_impl(self, input_batch, block_tables=None, slot_out=None):
+        """Use unique kv_cache_positions for tree spec KV mapping; RoPE stays on positions.
+
+        ``slot_out`` receives the slot mappings instead of the persistent slot
+        buffer, whose rows beyond the batch the kernel fills with the padding
+        id; only a batch the step is about to run may overwrite that buffer.
+        """
         if self.tree_shape is None or input_batch.kv_cache_positions is None:
             return super().prepare_attn(input_batch)
 
@@ -2040,6 +2078,7 @@ class NPUModelRunner(GPUModelRunner):
             input_batch.query_start_loc,
             input_batch.kv_cache_positions,
             num_tokens_padded=input_batch.num_tokens_after_padding,
+            out=slot_out,
         )
         return block_tables, slot_mappings
 

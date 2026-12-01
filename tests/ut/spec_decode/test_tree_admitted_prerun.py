@@ -153,7 +153,9 @@ class PrerunStepTest(unittest.TestCase):
 
     def test_clear_capacity_inputs_keeps_the_prologue_and_narrow_results(self):
         step, so, narrowed = self._full_step()
+        step.narrow_slots_written = True
         step.clear_capacity_inputs()
+        self.assertFalse(step.narrow_slots_written)
         self.assertIs(step.scheduler_output, so)
         self.assertTrue(step.prologue_done)
         for name in ("batch_req_state", "uniform", "desc", "input_batch", "block_tables", "slot_mappings"):
@@ -187,6 +189,7 @@ class PrerunStepTest(unittest.TestCase):
         self.assertIsNone(step.input_batch)
         self.assertIsNone(step.narrow_input_batch)
         self.assertFalse(step.derived)
+        self.assertFalse(step.narrow_slots_written)
 
 
 class PrerunStatsTest(unittest.TestCase):
@@ -390,6 +393,47 @@ class CapacitySlotPrefixTest(unittest.TestCase):
         step.derived = True
         step.slot_mappings = None
         self.assertIsNone(prerun.capacity_slot_prefix(step, _NarrowBatch(17), step.block_tables))
+
+    def test_narrow_slot_computation_invalidates_the_capacity_rows(self):
+        # The slot kernel pads every row beyond the batch it computed, so the
+        # capacity rows are gone once a narrow batch was written into them.
+        step = self._step()
+        step.narrow_slots_written = True
+        self.assertIsNone(prerun.capacity_slot_prefix(step, _NarrowBatch(17), step.block_tables))
+        self.assertIsNone(prerun.capacity_slot_prefix(step, _NarrowBatch(65), step.block_tables))
+        step.narrow_slots_written = False
+        out = prerun.capacity_slot_prefix(step, _NarrowBatch(17), step.block_tables)
+        self.assertTrue(torch.equal(out, step.slot_mappings[:, :17]))
+
+
+class DescribeMismatchTest(unittest.TestCase):
+    def test_equal_tensors_have_no_mismatch(self):
+        a = torch.arange(12, dtype=torch.int32).view(2, 6)
+        self.assertEqual(prerun.describe_mismatch(a, a.clone()), "none")
+
+    def test_non_tensors_are_reported_as_such(self):
+        self.assertEqual(prerun.describe_mismatch(None, torch.zeros(3)), "<non-tensor>")
+        self.assertEqual(prerun.describe_mismatch("sm", "sm"), "<non-tensor>")
+
+    def test_different_shapes_are_reported_without_a_device_read(self):
+        out = prerun.describe_mismatch(torch.zeros(2, 6), torch.zeros(2, 5))
+        self.assertEqual(out, "shapes (2, 6) vs (2, 5)")
+
+    def test_lists_the_first_differing_entries_with_their_index(self):
+        a = torch.tensor([[10, 11, 12], [13, 14, 15]], dtype=torch.int32)
+        b = a.clone()
+        b[0, 2] = -1
+        b[1, 0] = -1
+        out = prerun.describe_mismatch(a, b)
+        self.assertEqual(out, "2 differing entries: (0, 2): 12 vs -1, (1, 0): 13 vs -1")
+
+    def test_the_list_is_capped_and_the_rest_counted(self):
+        a = torch.zeros(20, dtype=torch.int32)
+        b = torch.ones(20, dtype=torch.int32)
+        out = prerun.describe_mismatch(a, b, limit=3)
+        self.assertTrue(out.startswith("20 differing entries: (0,): 0 vs 1, (1,): 0 vs 1, (2,): 0 vs 1"))
+        self.assertTrue(out.endswith("(+17 more)"))
+        self.assertEqual(out.count(" vs "), 3)
 
 
 def _batch(values=(1, 2, 3), *, req_ids=("a",), mode=_Mode.FULL, dtype=np.int32):
