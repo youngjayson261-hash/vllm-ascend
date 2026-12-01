@@ -571,20 +571,44 @@ class BindArgumentsTest(unittest.TestCase):
                     kv_cache_config=kv,
                 ),
             ),
-            ((state,), dict(input_batch=ib, cudagraph_mode=mode, block_tables=bt, slot_mappings=slot, attn_groups=groups, kv_cache_config=kv, model_specific={})),
+            (
+                (state,),
+                dict(
+                    input_batch=ib,
+                    cudagraph_mode=mode,
+                    block_tables=bt,
+                    slot_mappings=slot,
+                    attn_groups=groups,
+                    kv_cache_config=kv,
+                    model_specific={},
+                ),
+            ),
         ]
         for args, kwargs in calls:
             with self.subTest(n_args=len(args), kwargs=sorted(kwargs)):
                 self.assertEqual(prerun.bind_arguments(method, args, kwargs), self._reference(method, *args, **kwargs))
         pre = self._State.preprocess_state
-        self.assertEqual(prerun.bind_arguments(pre, (state, ib, bt, kv, 7), {}), self._reference(pre, state, ib, bt, kv, 7))
+        self.assertEqual(
+            prerun.bind_arguments(pre, (state, ib, bt, kv, 7), {}), self._reference(pre, state, ib, bt, kv, 7)
+        )
 
     def test_a_call_the_signature_rejects_raises_like_inspect(self):
         method = self._State.prepare_attn
         state = object()
         bad = [
             ((state, object()), {}),  # a required argument is missing
-            ((state,), dict(input_batch=1, cudagraph_mode=2, block_tables=3, slot_mappings=4, attn_groups=5, kv_cache_config=6, other=7)),
+            (
+                (state,),
+                dict(
+                    input_batch=1,
+                    cudagraph_mode=2,
+                    block_tables=3,
+                    slot_mappings=4,
+                    attn_groups=5,
+                    kv_cache_config=6,
+                    other=7,
+                ),
+            ),
             ((state,) + (object(),) * 10, {}),  # too many positional arguments
             ((state, 1, 2, 3, 4, 5, 6), {"input_batch": 1}),  # given twice
         ]
