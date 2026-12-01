@@ -65,6 +65,25 @@ def predict_descriptor(
     return cudagraph_manager.dispatch(num_reqs, num_tokens, uniform_token_count, 0, max_query_len=max_query_len)
 
 
+def capacity_slot_prefix(step: PrerunStep, input_batch: Any, block_tables: Any) -> Any | None:
+    """The slot mappings of a derived narrow batch, read off the capacity ones.
+
+    The slot kernel writes row ``i`` from the position of that row and the block
+    table of its request, into the persistent slot buffer. A derived batch is a
+    row prefix of the capacity batch over the same requests and block tables,
+    so its rows already hold the capacity result and the kernel is skipped.
+    ``None`` whenever that does not hold; the caller then recomputes.
+    """
+    if not step.derived or step.slot_mappings is None or block_tables is None:
+        return None
+    if block_tables is not step.block_tables:
+        return None
+    num_tokens = input_batch.num_tokens_after_padding
+    if step.slot_mappings.shape[1] < num_tokens:
+        return None
+    return step.slot_mappings[:, :num_tokens]
+
+
 @dataclass
 class PrerunStep:
     """Everything one ``execute_model`` pre-ran, keyed by scheduler output identity."""
@@ -117,6 +136,7 @@ class PrerunStats:
         self.derived = 0
         self.from_scratch = 0
         self.reused_capacity = 0
+        self.slot_reused = 0
         self.fallback = 0
         self.verify_fail = 0
 
@@ -124,7 +144,7 @@ class PrerunStats:
         return (
             f"prologue={self.prologue} capacity={self.capacity} derived={self.derived} "
             f"from_scratch={self.from_scratch} reused_capacity={self.reused_capacity} "
-            f"fallback={self.fallback} verify_fail={self.verify_fail}"
+            f"slot_reused={self.slot_reused} fallback={self.fallback} verify_fail={self.verify_fail}"
         )
 
 

@@ -107,7 +107,7 @@ from vllm_ascend.observability.runtime_guard.hooks import (
     runtime_guard_step,
 )
 from vllm_ascend.observability.runtime_guard.processor import RuntimeGuardProcessor
-from vllm_ascend.ops.rotary_embedding import set_cos_and_sin, update_cos_sin
+from vllm_ascend.ops.rotary_embedding import reuse_cos_sin_prefix, set_cos_and_sin, update_cos_sin
 from vllm_ascend.ops.triton.spec_decode.fused_spec_prep import fused_tree_spec_prep, prepare_tree_decode_inputs
 from vllm_ascend.utils import (
     create_hccl_pg_options,
@@ -140,6 +140,7 @@ from vllm_ascend.worker.v2.spec_decode import init_speculator
 from vllm_ascend.worker.v2.spec_decode.tree.admitted_prerun import (
     PrerunStats,
     PrerunStep,
+    capacity_slot_prefix,
     compare_input_batches,
     predict_descriptor,
     prerun_enabled,
@@ -314,6 +315,7 @@ class NPUModelRunner(GPUModelRunner):
                 )
             self._admitted_stats = AdmittedWidthStats()
             self._prerun_stats = PrerunStats()
+            self._prerun_cu_num_logits = None
         # AscendInputBuffers has extra `seq_lens_cpu` attribute.
         # so reinitialize input_buffers here.
         self.input_buffers: AscendInputBuffers = AscendInputBuffers(
@@ -1040,12 +1042,17 @@ class NPUModelRunner(GPUModelRunner):
             else:
                 step.derived = True
                 self._prerun_stats.derived += 1
-            # Block tables depend on the request set only; slot mappings also
-            # on the row count and are always recomputed.
+            # Block tables depend on the request set only. Slot mappings also
+            # depend on the row count, but a derived batch is a row prefix of
+            # the capacity batch, so its rows are already in the slot buffer.
             block_tables = None
             if ib.num_reqs_after_padding == step.input_batch.num_reqs_after_padding:
                 block_tables = step.block_tables
-            block_tables, slot_mappings = self._prepare_attn_impl(ib, block_tables=block_tables)
+            slot_mappings = capacity_slot_prefix(step, ib, block_tables)
+            if slot_mappings is None:
+                block_tables, slot_mappings = self._prepare_attn_impl(ib, block_tables=block_tables)
+            else:
+                self._prerun_stats.slot_reused += 1
             step.narrowed = narrowed
             step.narrow_batch_req_state = brs
             step.narrow_uniform = uniform
@@ -1139,7 +1146,9 @@ class NPUModelRunner(GPUModelRunner):
         cu_num_logits_np = np.empty(num_reqs + 1, dtype=np.int32)
         cu_num_logits_np[0] = 0
         np.cumsum(num_logits, out=cu_num_logits_np[1:])
-        cu_num_logits = async_copy_to_gpu(cu_num_logits_np, device=self.device)
+        if self._prerun_cu_num_logits is None:
+            self._prerun_cu_num_logits = torch.empty(self.max_num_reqs + 1, dtype=torch.int32, device=self.device)
+        cu_num_logits = async_copy_to_gpu(cu_num_logits_np, out=self._prerun_cu_num_logits[: num_reqs + 1])
 
         query_start_loc_np = np.empty(self.max_num_reqs + 2, dtype=np.int32)
         query_start_loc_np[0] = 0
@@ -1200,7 +1209,11 @@ class NPUModelRunner(GPUModelRunner):
         ib.max_seq_len_np = brs.max_seq_len_np
         ib.input_ids = self.input_buffers.input_ids[:num_tokens_after_padding]
         ib.positions = self.input_buffers.positions[:num_tokens_after_padding]
-        ib.is_padding = self.prepare_padding_mask(num_tokens, num_tokens_after_padding)
+        if num_tokens_after_padding <= full.num_tokens:
+            # Every narrow row is a valid capacity row, already marked so.
+            ib.is_padding = self.input_buffers.is_padding[:num_tokens_after_padding]
+        else:
+            ib.is_padding = self.prepare_padding_mask(num_tokens, num_tokens_after_padding)
         ib.logits_indices = full.logits_indices[:total_num_logits]
         ib.cu_num_logits = cu_num_logits
         ib.cu_num_logits_np = cu_num_logits_np
@@ -1208,11 +1221,19 @@ class NPUModelRunner(GPUModelRunner):
         ib.attn_state = attn_state
         ib.tree_target_graph_desc = desc
         ib.kv_cache_positions = self.input_buffers.kv_cache_positions[:num_tokens_after_padding]
-        update_cos_sin(ib.positions)
+        # The capacity run filled the RoPE tables from the same positions for
+        # all of its rows; the narrow rows are their prefix.
+        if not reuse_cos_sin_prefix(num_tokens_after_padding):
+            update_cos_sin(ib.positions)
         return ib
 
     def _verify_prerun(self, step: PrerunStep) -> None:
         """Recompute the derived batch the regular way and compare every field."""
+        # Both slot mappings live in the same persistent buffer: keep a copy of
+        # the derived one before the recomputation overwrites it.
+        derived_slot_mappings = step.narrow_slot_mappings
+        if torch.is_tensor(derived_slot_mappings):
+            derived_slot_mappings = derived_slot_mappings.clone()
         ref = self._prepare_inputs_impl(step.narrowed, step.narrow_batch_req_state, step.narrow_desc)
         block_tables, slot_mappings = self._prepare_attn_impl(ref)
         diffs = compare_input_batches(step.narrow_input_batch, ref)
@@ -1221,7 +1242,7 @@ class NPUModelRunner(GPUModelRunner):
         # results free of device reads.
         if not values_equal(step.narrow_block_tables, block_tables):
             diffs.append("block_tables")
-        if not values_equal(step.narrow_slot_mappings, slot_mappings):
+        if not values_equal(derived_slot_mappings, slot_mappings):
             diffs.append("slot_mappings")
         if diffs:
             self._prerun_stats.verify_fail += 1

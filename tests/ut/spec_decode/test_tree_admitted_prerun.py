@@ -172,11 +172,63 @@ class PrerunStatsTest(unittest.TestCase):
         stats.derived = 1
         stats.from_scratch = 1
         stats.reused_capacity = 0
+        stats.slot_reused = 1
         stats.fallback = 0
         stats.verify_fail = 0
         summary = stats.summary()
-        for name in ("prologue", "capacity", "derived", "from_scratch", "reused_capacity", "fallback", "verify_fail"):
+        for name in (
+            "prologue",
+            "capacity",
+            "derived",
+            "from_scratch",
+            "reused_capacity",
+            "slot_reused",
+            "fallback",
+            "verify_fail",
+        ):
             self.assertIn(f"{name}={getattr(stats, name)}", summary)
+
+
+@dataclass
+class _NarrowBatch:
+    num_tokens_after_padding: int
+
+
+class CapacitySlotPrefixTest(unittest.TestCase):
+    """A derived narrow batch reads its slot mappings off the capacity ones."""
+
+    def _step(self, width=65):
+        step = prerun.PrerunStep(scheduler_output=object())
+        step.block_tables = ("bt",)
+        step.slot_mappings = torch.arange(2 * width, dtype=torch.int32).view(2, width)
+        step.derived = True
+        return step
+
+    def test_derived_prefix_of_the_same_block_tables_is_a_view(self):
+        step = self._step()
+        out = prerun.capacity_slot_prefix(step, _NarrowBatch(17), step.block_tables)
+        self.assertEqual(tuple(out.shape), (2, 17))
+        self.assertTrue(torch.equal(out, step.slot_mappings[:, :17]))
+        # A view of the capacity rows, not a copy.
+        self.assertEqual(out.data_ptr(), step.slot_mappings.data_ptr())
+
+    def test_full_width_reads_every_capacity_row(self):
+        step = self._step()
+        out = prerun.capacity_slot_prefix(step, _NarrowBatch(65), step.block_tables)
+        self.assertTrue(torch.equal(out, step.slot_mappings))
+
+    def test_every_other_case_recomputes(self):
+        step = self._step()
+        self.assertIsNone(prerun.capacity_slot_prefix(step, _NarrowBatch(17), None))
+        self.assertIsNone(prerun.capacity_slot_prefix(step, _NarrowBatch(17), ("other",)))
+        # More rows than the capacity batch holds.
+        self.assertIsNone(prerun.capacity_slot_prefix(step, _NarrowBatch(66), step.block_tables))
+        # From-scratch narrow inputs are not a capacity prefix.
+        step.derived = False
+        self.assertIsNone(prerun.capacity_slot_prefix(step, _NarrowBatch(17), step.block_tables))
+        step.derived = True
+        step.slot_mappings = None
+        self.assertIsNone(prerun.capacity_slot_prefix(step, _NarrowBatch(17), step.block_tables))
 
 
 def _batch(values=(1, 2, 3), *, req_ids=("a",), mode=_Mode.FULL, dtype=np.int32):
