@@ -20,6 +20,7 @@
 import functools
 import inspect
 import logging
+import os
 from collections.abc import Mapping
 from contextlib import AbstractContextManager, contextmanager, nullcontext
 from copy import copy, deepcopy
@@ -59,7 +60,7 @@ from vllm.v1.worker.gpu.model_runner import (
 from vllm.v1.worker.gpu.model_states.mamba_hybrid import MambaHybridModelState
 from vllm.v1.worker.gpu.spec_decode.speculator import DraftModelSpeculator
 
-from vllm_ascend.ascend_config import get_ascend_config
+from vllm_ascend.ascend_config import get_ascend_config, get_tree_spec_config
 from vllm_ascend.ascend_forward_context import (
     MoECommType,
     get_mc2_tokens_capacity,
@@ -158,11 +159,17 @@ from vllm_ascend.worker.v2.spec_decode.tree.admitted_prerun import (
 from vllm_ascend.worker.v2.spec_decode.tree.admitted_width import (
     AdmittedWidthStats,
     narrow_scheduler_output,
+    narrow_scheduler_output_to_plan,
     resolve_narrowed_width,
+    resolve_width_plan,
 )
 from vllm_ascend.worker.v2.spec_decode.tree.draft_tokens import TreeDraftTokensHandler
 from vllm_ascend.worker.v2.spec_decode.tree.shape import TreeShape
 from vllm_ascend.worker.v2.spec_decode.tree.speculator import AscendDFlash2TreeSpeculator
+from vllm_ascend.worker.v2.tree_layer_snapshot import (
+    maybe_install_tree_layer_snapshot,
+    maybe_save_tree_layer_snapshot,
+)
 from vllm_ascend.worker.v2.states import AscendRequestState
 from vllm_ascend.worker.v2.utils import (
     AscendV2KVBlockZeroer,
@@ -398,6 +405,7 @@ class NPUModelRunner(GPUModelRunner):
             with track_host_offload_owners() as owners:
                 try:
                     super().load_model(load_dummy_weights, *args, **kwargs)
+                    maybe_install_tree_layer_snapshot(self)
                 except BaseException:
                     # self.model may not exist yet. Close every recorded owner
                     # without collectives and retain failures for shutdown retry.
@@ -909,6 +917,7 @@ class NPUModelRunner(GPUModelRunner):
                 # finalize after sample_tokens(), including non-last PP ranks.
                 self._finalize_dump_data()
 
+        maybe_save_tree_layer_snapshot(self, scheduler_output, dummy_run, is_profile)
         return output
 
     def _narrow_to_admitted_width(self, scheduler_output: SchedulerOutput) -> SchedulerOutput:
@@ -928,6 +937,22 @@ class NPUModelRunner(GPUModelRunner):
         readback = getattr(self.draft_tokens_handler, "admitted", None)
         if readback is None:
             return scheduler_output
+        tree_config = get_tree_spec_config(self.vllm_config)
+        if tree_config is not None and tree_config.ragged_verify:
+            admitted = readback.take()
+            if admitted is None:
+                return scheduler_output
+            budget = self.tree_shape.draft_node_budget
+            plan = resolve_width_plan(scheduler_output, admitted, budget=budget)
+            self._admitted_stats.record(admitted, plan.uniform_width if plan is not None else None)
+            if self._admitted_stats.steps % 50 == 0:
+                logger.info("tau admitted nodes (exact ragged): %s", self._admitted_stats.summary())
+            self._spec_prev_width = None
+            if plan is None:
+                return scheduler_output
+            if plan.is_ragged and os.environ.get("VLLM_ASCEND_TREE_RAGGED_TRACE") == "1":
+                logger.info("ragged verify widths=%s qsl=%s", plan.widths, plan.query_start_loc)
+            return narrow_scheduler_output_to_plan(scheduler_output, plan, budget=budget)
         step = None
         if readback.pending and self._prerun_supported():
             step = self._prerun_capacity(scheduler_output)
@@ -1700,6 +1725,7 @@ class NPUModelRunner(GPUModelRunner):
         num_tokens = batch_req_state.num_tokens
         num_tokens_after_padding = max(num_tokens, batch_desc.num_tokens)
         graph_num_reqs = batch_desc.num_reqs
+        ragged_tree_graph = self._is_ragged_tree_graph(batch_desc)
         global_graph_num_reqs = (
             self.pcp_manager.get_global_graph_num_reqs(batch_desc) if self.pcp_manager is not None else None
         )
@@ -1793,6 +1819,7 @@ class NPUModelRunner(GPUModelRunner):
                 batch_desc.cg_mode,
                 graph_num_reqs,
                 uniform_query_len=batch_desc.uniform_token_count,
+                ragged_tree_graph=ragged_tree_graph,
             )
 
         query_start_loc = self.input_buffers.query_start_loc
@@ -1989,6 +2016,7 @@ class NPUModelRunner(GPUModelRunner):
             cu_num_logits=cu_num_logits,
             cu_num_logits_np=cu_num_logits_np,
             has_structured_output_reqs=scheduler_output.has_structured_output_requests,
+            max_query_len=batch_desc.max_query_len if ragged_tree_graph else None,
             # TODO: only populated for R-SWA (not supported yet).
             prompt_lens=prompt_lens,
             # extra attributes for ascend npus.
@@ -2475,6 +2503,7 @@ class NPUModelRunner(GPUModelRunner):
         cudagraph_runtime_mode: CUDAGraphMode | None = None,
         batch_desc_num_reqs: int | None = None,
         uniform_query_len: int | None = None,
+        ragged_tree_graph: bool = False,
     ) -> tuple[np.ndarray, int]:
         """
         This function is only designed to satisfied the constraint that when the layout is TND,
@@ -2483,6 +2512,21 @@ class NPUModelRunner(GPUModelRunner):
         # TODO: need refactor later, related to vllm PR #34043 this pr delete func
         # relax_for_mixed_batch_cudagraphs, num_reqs no longer equals the actual number of requests.
         descriptor_num_reqs = batch_desc_num_reqs if batch_desc_num_reqs is not None else num_reqs_padded
+        if ragged_tree_graph:
+            if num_reqs != descriptor_num_reqs:
+                raise ValueError("Exact ragged FULL graphs require the captured request count")
+            if num_tokens_padded < int(query_start_loc_np[num_reqs]):
+                raise ValueError("Ragged FULL graph token capacity is smaller than the packed queries")
+            if os.environ.get("VLLM_ASCEND_TREE_RAGGED_TRACE") == "1":
+                logger.info(
+                    "ragged FULL input: mode=%s R=%s T=%s S=%s qsl=%s",
+                    cudagraph_runtime_mode,
+                    num_reqs,
+                    int(query_start_loc_np[num_reqs]),
+                    num_tokens_padded,
+                    query_start_loc_np[: num_reqs + 1].tolist(),
+                )
+            return query_start_loc_np, num_reqs
         query_len = uniform_query_len or self.decode_query_len
         # This checks query lengths, not request phase: short prefills can also
         # match. Graph dispatch is responsible for excluding incompatible prefills.
@@ -2520,6 +2564,16 @@ class NPUModelRunner(GPUModelRunner):
             num_reqs_padded = num_reqs_padded + 1
 
         return query_start_loc_np, num_reqs_padded
+
+    def _is_ragged_tree_graph(self, desc: BatchExecutionDescriptor) -> bool:
+        if self.tree_shape is None or desc.cg_mode != CUDAGraphMode.FULL or desc.uniform_token_count is not None:
+            return False
+        tree_config = get_tree_spec_config(self.vllm_config)
+        return bool(
+            tree_config is not None
+            and tree_config.ragged_verify
+            and desc.max_query_len == self.tree_shape.target_verification_width
+        )
 
     def _start_dump_data(self, **kwargs) -> None:
         if self.debugger is None or self._debugger_started:

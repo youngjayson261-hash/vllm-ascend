@@ -234,6 +234,73 @@ class TestNarrowSchedulerOutput(unittest.TestCase):
                 admitted.narrow_scheduler_output(out, width, budget=BUDGET)
 
 
+class TestVerifyWidthPlan(unittest.TestCase):
+    def test_mixed_widths_are_exact_and_packed(self):
+        out = make_scheduler_output(
+            {"a": FULL, "b": FULL, "c": FULL},
+            {k: [-1] * BUDGET for k in "abc"},
+        )
+        plan = admitted.resolve_width_plan(out, {"a": 4, "b": 8, "c": 16}, budget=BUDGET)
+        self.assertIsNotNone(plan)
+        self.assertEqual(plan.req_ids, ("a", "b", "c"))
+        self.assertEqual(plan.widths, (5, 9, 17))
+        self.assertEqual(plan.total_tokens, 31)
+        self.assertEqual(plan.max_width, 17)
+        self.assertIsNone(plan.uniform_width)
+        self.assertTrue(plan.is_ragged)
+        self.assertEqual(plan.query_start_loc, (0, 5, 14, 31))
+
+    def test_narrow_to_plan_preserves_original(self):
+        out = make_scheduler_output(
+            {"a": FULL, "b": FULL, "c": FULL},
+            {k: [-1] * BUDGET for k in "abc"},
+        )
+        original_drafts = out.scheduled_spec_decode_tokens["a"]
+        plan = admitted.resolve_width_plan(out, {"a": 4, "b": 8, "c": 16}, budget=BUDGET)
+        narrowed = admitted.narrow_scheduler_output_to_plan(out, plan, budget=BUDGET)
+        self.assertEqual(narrowed.num_scheduled_tokens, {"a": 5, "b": 9, "c": 17})
+        self.assertEqual(narrowed.total_num_scheduled_tokens, 31)
+        self.assertEqual(
+            {k: len(v) for k, v in narrowed.scheduled_spec_decode_tokens.items()},
+            {"a": 4, "b": 8, "c": 16},
+        )
+        self.assertEqual(out.num_scheduled_tokens, {"a": FULL, "b": FULL, "c": FULL})
+        self.assertEqual(out.total_num_scheduled_tokens, 3 * FULL)
+        self.assertIs(out.scheduled_spec_decode_tokens["a"], original_drafts)
+        self.assertEqual(len(original_drafts), BUDGET)
+        self.assertEqual(narrowed.finished_req_ids, ["done"])
+
+    def test_full_width_request_can_share_a_ragged_step(self):
+        out = make_scheduler_output({"a": FULL, "b": FULL}, {k: [-1] * BUDGET for k in "ab"})
+        plan = admitted.resolve_width_plan(out, {"a": BUDGET, "b": 0}, budget=BUDGET)
+        self.assertEqual(plan.widths, (FULL, 1))
+        narrowed = admitted.narrow_scheduler_output_to_plan(out, plan, budget=BUDGET)
+        self.assertEqual(narrowed.num_scheduled_tokens, {"a": FULL, "b": 1})
+
+    def test_uniform_narrow_width_is_not_ragged(self):
+        out = make_scheduler_output({"a": FULL, "b": FULL}, {k: [-1] * BUDGET for k in "ab"})
+        plan = admitted.resolve_width_plan(out, {"a": 4, "b": 4}, budget=BUDGET)
+        self.assertEqual(plan.uniform_width, 5)
+        self.assertFalse(plan.is_ragged)
+
+    def test_no_shrink_or_unsupported_batch_returns_none(self):
+        empty = make_scheduler_output({}, {})
+        self.assertIsNone(admitted.resolve_width_plan(empty, {}, budget=BUDGET))
+        full = make_scheduler_output({"a": FULL}, {"a": [-1] * BUDGET})
+        self.assertIsNone(admitted.resolve_width_plan(full, {"a": BUDGET}, budget=BUDGET))
+        self.assertIsNone(admitted.resolve_width_plan(full, {}, budget=BUDGET))
+        prefill = make_scheduler_output({"a": 7}, {"a": []})
+        self.assertIsNone(admitted.resolve_width_plan(prefill, {"a": 4}, budget=BUDGET))
+        truncated = make_scheduler_output({"a": 11}, {"a": [-1] * 10})
+        self.assertIsNone(admitted.resolve_width_plan(truncated, {"a": 4}, budget=BUDGET))
+
+    def test_invalid_admitted_count_fails_fast(self):
+        out = make_scheduler_output({"a": FULL}, {"a": [-1] * BUDGET})
+        for count in (-1, BUDGET + 1):
+            with self.assertRaises(ValueError):
+                admitted.resolve_width_plan(out, {"a": count}, budget=BUDGET)
+
+
 class TestAdmittedCountReadback(unittest.TestCase):
     def test_take_without_record_is_none(self):
         readback, *_ = make_readback()
@@ -413,6 +480,12 @@ class TestTokenKeyedCandidates(unittest.TestCase):
         self.assertEqual(table[(17, 0)], [descs[0]])
         self.assertEqual(table[(17, 1)], [descs[1]])
 
+    def test_uniform_fallback_precedes_ragged_at_the_same_capacity(self):
+        uniform = _desc(1560, 24, 65, max_query_len=65)
+        ragged = _desc(1560, 24, None, max_query_len=65)
+        table = admitted.token_keyed_candidates([ragged, uniform], [0])
+        self.assertEqual(table[(1560, 0)], [uniform, ragged])
+
 
 class TestGearDispatch(unittest.TestCase):
     def _table(self, sizes, max_num_reqs):
@@ -527,6 +600,27 @@ class TestGearCaptureDescs(unittest.TestCase):
         self.assertEqual(
             admitted.served_gears(admitted.gear_capture_descs(_core_descs([1]), [1], FULL, 1), FULL, 1), ()
         )
+
+
+class TestRaggedCaptureDescs(unittest.TestCase):
+    def test_exact_request_count_and_static_token_capacities(self):
+        full = _desc(1560, 24, 65, max_query_len=65)
+        descs = admitted.ragged_capture_descs([full], [128, 256, 1560], 65, 24)
+        ragged = [d for d in descs if d.uniform_token_count is None]
+        self.assertIn(full, descs)
+        self.assertEqual([(d.num_tokens, d.num_reqs, d.max_query_len) for d in ragged], [(1560, 24, 65), (256, 24, 65), (128, 24, 65)])
+
+    def test_invalid_capacities_and_microbatches_are_excluded(self):
+        full = _desc(195, 3, 65, max_query_len=65)
+        microbatch = _desc(195, 3, 65, max_query_len=65, num_ubatches=2)
+        descs = admitted.ragged_capture_descs([microbatch, full], [1, 2, 3, 84, 195, 196], 65, 3)
+        self.assertEqual(
+            [(d.num_tokens, d.num_reqs, d.uniform_token_count) for d in descs],
+            [(195, 3, 65), (195, 3, None), (84, 3, None), (3, 3, None)],
+        )
+
+    def test_no_full_graph_template_yields_nothing(self):
+        self.assertEqual(admitted.ragged_capture_descs([], [128, 256], 65, 24), [])
 
 
 class TestTreeQueryWidths(unittest.TestCase):

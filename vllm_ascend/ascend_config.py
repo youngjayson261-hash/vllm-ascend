@@ -532,6 +532,8 @@ class TreeSpecConfig:
     budget: int = Field(ge=1, le=128, strict=True)
     candidate_size: Literal[64] = 64
     tau: float = Field(default=0.0, ge=0.0, le=1.0)
+    verify_attention_backend: Literal["fia", "fa3"] = "fia"
+    ragged_verify: bool = False
 
     def validate_runtime(self, vllm_config: VllmConfig) -> None:
         spec = vllm_config.speculative_config
@@ -548,13 +550,16 @@ class TreeSpecConfig:
         if (
             spec.enable_adaptive_verification
             or spec.uses_dynamic_speculative_decoding()
-            or spec.prefill_context_kv_only
+            # Older vLLM cores predate this opt-in mode and therefore have
+            # the same semantics as the upstream default (disabled).
+            or getattr(spec, "prefill_context_kv_only", False)
         ):
             raise ValueError("MegaTree requires fixed-depth speculative decoding on the target")
         parallel = vllm_config.parallel_config
         if parallel.pipeline_parallel_size != 1 or parallel.prefill_context_parallel_size != 1:
             raise ValueError("MegaTree does not support pipeline or prefill context parallelism")
-        if parallel.decode_context_parallel_size != 1 or spec.draft_decode_context_parallel_size not in (None, 1):
+        if (parallel.decode_context_parallel_size != 1
+                or getattr(spec, "draft_decode_context_parallel_size", None) not in (None, 1)):
             raise ValueError("MegaTree does not support decode context parallelism")
 
 

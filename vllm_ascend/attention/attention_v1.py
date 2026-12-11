@@ -42,6 +42,7 @@ from vllm.v1.attention.ops.pcp import _gather_prefill_cache_inputs  # type: igno
 from vllm.v1.kv_cache_interface import AttentionSpec, CrossAttentionSpec
 
 from vllm_ascend.ascend_forward_context import _EXTRA_CTX
+from vllm_ascend.ascend_config import get_tree_spec_config
 from vllm_ascend.attention.attention_mask import AttentionMaskBuilder
 from vllm_ascend.attention.context_parallel.common_cp import (
     get_pcp_num_replicated_tokens,
@@ -49,6 +50,7 @@ from vllm_ascend.attention.context_parallel.common_cp import (
 )
 from vllm_ascend.attention.tree_spec import (
     align_up,
+    dummy_tree_visibility,
     tree_batch_width,
     tree_decode_threshold,
     tree_spec_enabled,
@@ -228,6 +230,8 @@ class AscendMetadata:
     # for. Only used on the eager path -- graph capture bypasses the cache so
     # the metadata op executes inside the captured region.
     qfa_metadata_cache: dict = field(default_factory=dict)
+    # Graph-stable FA3 scheduler storage, keyed by the target layer spec.
+    fa3_scheduler_metadata: dict[tuple, torch.Tensor] = field(default_factory=dict)
     pcp_local_num_input_tokens: int | None = None
     # Resolved by the builder; execution must not infer layout from tensor sizes.
     uses_pcp_sharded_layout: bool = False
@@ -291,6 +295,24 @@ class AscendAttentionMetadataBuilder(AttentionMetadataBuilder[AscendMetadata]):
                 query_len=self.decode_threshold,
                 kv_len=align_up(int(self.model_config.max_model_len)),
             )
+        tree_config = get_tree_spec_config(vllm_config)
+        self.tree_fa3_enabled = (
+            tree_config is not None and tree_config.verify_attention_backend == "fa3"
+        )
+        self.tree_ragged_verify = tree_config is not None and tree_config.ragged_verify
+        self.block_size = getattr(kv_cache_spec, "block_size", None)
+        self.max_num_reqs = scheduler_config.max_num_seqs
+        self.capture_sizes = set(self.compilation_config.cudagraph_capture_sizes or [])
+        self.fa3_scheduler_buffers: dict[tuple, dict[tuple, torch.Tensor]] = {}
+        self.fa3_scheduler_specs: set[tuple] = set()
+        if self.tree_fa3_enabled:
+            for name in layer_names or []:
+                impl = self.compilation_config.static_forward_context[name].impl
+                self.fa3_scheduler_specs.add((
+                    impl.num_heads, impl.num_kv_heads, impl.head_size,
+                    kv_cache_spec.dtype, impl.scale, impl.logits_soft_cap,
+                    impl.sliding_window,
+                ))
 
     @classmethod
     def get_cudagraph_support(
@@ -345,7 +367,12 @@ class AscendAttentionMetadataBuilder(AttentionMetadataBuilder[AscendMetadata]):
             speculative_config=self.speculative_config,
             vllm_config=self.vllm_config,
         )
-        slot_mapping = common_attn_metadata.slot_mapping[:num_actual_tokens]
+        num_slot_rows = (
+            common_attn_metadata.num_input_tokens
+            if self.tree_fa3_enabled and self.tree_ragged_verify
+            else num_actual_tokens
+        )
+        slot_mapping = common_attn_metadata.slot_mapping[:num_slot_rows]
         # this slot_mapping override doesn't work since vllm will override it again. We should fix it vllm.
         # see: https://github.com/vllm-project/vllm/blob/ce88756b967c2c5006746a424c15dd59a284ed8c/vllm/model_executor/layers/attention/cross_attention.py#L117
         if isinstance(self.kv_cache_spec, CrossAttentionSpec):
@@ -354,16 +381,35 @@ class AscendAttentionMetadataBuilder(AttentionMetadataBuilder[AscendMetadata]):
         attn_state = common_attn_metadata.attn_state
 
         if self.tree_spec_enabled:
-            attn_mask = self.attn_mask_builder.get_attention_mask(
-                common_attn_metadata.causal,
-                self.model_config,
-                tree_visibility=common_attn_metadata.tree_visibility,
-                seq_lens=seq_lens,
-                num_decode=num_decodes,
-                num_tokens=num_actual_tokens,
-                for_capture=common_attn_metadata.for_cudagraph_capture,
-                common_attn_metadata=common_attn_metadata,
+            tree_visibility = common_attn_metadata.tree_visibility
+            use_ragged_tree_fa3 = (
+                self.tree_fa3_enabled and self.tree_ragged_verify and num_decodes > 0 and num_prefills == 0
             )
+            if (
+                use_ragged_tree_fa3
+                and tree_visibility is None
+                and common_attn_metadata.for_cudagraph_capture
+            ):
+                tree_visibility = dummy_tree_visibility(num_decodes, self.device)
+            if use_ragged_tree_fa3 and tree_visibility is not None:
+                attn_mask = self.attn_mask_builder.get_packed_tree_attention_mask(
+                    tree_visibility,
+                    common_attn_metadata.seq_lens,
+                    num_decodes,
+                    common_attn_metadata.num_input_tokens,
+                    common_attn_metadata,
+                )
+            else:
+                attn_mask = self.attn_mask_builder.get_attention_mask(
+                    common_attn_metadata.causal,
+                    self.model_config,
+                    tree_visibility=tree_visibility,
+                    seq_lens=seq_lens,
+                    num_decode=num_decodes,
+                    num_tokens=num_actual_tokens,
+                    for_capture=common_attn_metadata.for_cudagraph_capture,
+                    common_attn_metadata=common_attn_metadata,
+                )
         else:
             attn_mask = self.attn_mask_builder.get_attention_mask(common_attn_metadata.causal, self.model_config)
 
@@ -485,9 +531,80 @@ class AscendAttentionMetadataBuilder(AttentionMetadataBuilder[AscendMetadata]):
             causal=common_attn_metadata.causal,
             model_runner_type=self.model_config.runner_type,
         )
+        if self.tree_fa3_enabled:
+            self._prepare_tree_fa3_metadata(attn_metadata, common_attn_metadata)
         if pcp_shard_slot_mapping is not None:
             self._finalize_pcp_metadata(attn_metadata, pcp_shard_slot_mapping)
         return attn_metadata
+
+    def _prepare_tree_fa3_metadata(self, metadata, common) -> None:
+        """Build target-verify FA3 tiling and retain replay-stable storage."""
+        if (not metadata.num_decodes or metadata.block_tables is None
+                or metadata.attn_mask is None or metadata.attn_mask.ndim not in (2, 4)):
+            return
+        batch_size = metadata.num_decodes
+        # Decode rows precede prefill rows in the split path. Only their qsl
+        # describes the tree; a mixed step's global max_query_len may be a
+        # several-thousand-token prefill and is not a verification width.
+        decode_qsl_cpu = common.query_start_loc_cpu[:batch_size + 1]
+        decode_widths = decode_qsl_cpu.diff()
+        num_tokens = int(decode_qsl_cpu[-1])
+        width = tree_batch_width(num_tokens, batch_size)
+        if width is None:
+            tree_config = get_tree_spec_config(self.vllm_config)
+            if bool((decode_widths <= 0).any()):
+                raise ValueError("Tree decode FA3 metadata requires positive decode row widths")
+            if tree_config is not None and tree_config.ragged_verify:
+                width = self.decode_threshold
+            else:
+                # Uniform batches can still mix per-request widths when a tree
+                # is truncated by the remaining max-model-length budget near
+                # the end of generation. Fall back to the packed max width.
+                width = int(decode_widths.max())
+        from flash_attn_npu_3 import get_scheduler_metadata
+        from vllm_ascend.attention.flash_attention_v3 import _get_window_size
+
+        qsl = metadata.query_start_loc_gpu[:batch_size + 1]
+        seq_lens = metadata.seq_lens_gpu[:batch_size]
+        block_tables = metadata.block_tables[:batch_size]
+        num_input_tokens = common.num_input_tokens or common.num_actual_tokens
+        graph_capture_size = num_input_tokens in self.capture_sizes
+        graph_key = (
+            (qsl.data_ptr(), seq_lens.data_ptr(), block_tables.data_ptr()),
+            num_input_tokens, width, False,
+        )
+        scheduler = self.fa3_scheduler_buffers.setdefault(graph_key, {}) if graph_capture_size else {}
+        for spec in self.fa3_scheduler_specs:
+            (num_heads, num_kv_heads, head_size, dtype, scale,
+             softcap, sliding_window) = spec
+            tiling = get_scheduler_metadata(
+                batch_size=batch_size,
+                max_seqlen_q=width,
+                max_seqlen_k=block_tables.shape[1] * self.block_size,
+                num_heads_q=num_heads,
+                num_heads_kv=num_kv_heads,
+                headdim=head_size,
+                cache_seqlens=seq_lens,
+                qkv_dtype=dtype,
+                cu_seqlens_q=qsl,
+                page_size=self.block_size,
+                causal=False,
+                window_size=_get_window_size(sliding_window, False),
+                has_softcap=softcap != 0.0,
+                num_splits=0,
+            )
+            if spec in scheduler:
+                buffer = scheduler[spec]
+                if tiling.nbytes > buffer.untyped_storage().nbytes():
+                    raise RuntimeError("FA3 scheduler metadata exceeds graph-stable capacity")
+                buffer.resize_(tiling.shape).copy_(tiling)
+            elif graph_capture_size:
+                reserve = self.max_num_reqs * seq_lens.element_size()
+                buffer = tiling.new_empty(tiling.numel() + reserve)
+                scheduler[spec] = buffer[:tiling.numel()].copy_(tiling)
+            else:
+                scheduler[spec] = tiling
+        metadata.fa3_scheduler_metadata = scheduler
 
     def _finalize_pcp_metadata(
         self,
@@ -677,6 +794,24 @@ class AscendAttentionBackendImpl(AttentionImpl):
         self.num_kv_heads = num_heads if num_kv_heads is None else num_kv_heads
         self.hidden_size = self.num_heads * self.head_size
         self.sliding_window = sliding_window
+        self.logits_soft_cap = 0.0 if logits_soft_cap is None else logits_soft_cap
+        tree_config = get_tree_spec_config(self.vllm_config)
+        self.tree_fa3_enabled = (
+            tree_config is not None and tree_config.verify_attention_backend == "fa3"
+        )
+        self.tree_ragged_verify = tree_config is not None and tree_config.ragged_verify
+        self.decode_threshold = tree_decode_threshold(self.vllm_config) if tree_config is not None else 1
+        if self.tree_fa3_enabled and torch.npu.is_available():
+            from vllm_ascend.attention.flash_attention_v3 import _initialize_fa3_scheduler
+            spec = (
+                self.num_heads, self.num_kv_heads, self.head_size,
+                self.vllm_config.model_config.dtype, self.scale,
+                self.logits_soft_cap, self.sliding_window,
+            )
+            _initialize_fa3_scheduler(
+                torch.device("npu", torch.npu.current_device()), {spec},
+                self.vllm_config.cache_config.block_size or 128,
+            )
         self._non_causal_swa_attn_mask: torch.Tensor | None = None
         if alibi_slopes is not None:
             alibi_slopes = torch.tensor(alibi_slopes, dtype=torch.float32, device="npu")
@@ -884,6 +1019,13 @@ class AscendAttentionBackendImpl(AttentionImpl):
         return attn_mask
 
     @staticmethod
+    def _pack_ragged_tree_fa3_mask(attn_mask: torch.Tensor, row_widths: tuple[int, ...]) -> torch.Tensor:
+        """Pack each request's full-width tree-mask prefix into TND row order."""
+        if attn_mask.ndim != 4 or attn_mask.shape[0] != len(row_widths):
+            raise ValueError("Ragged FA3 expects one full-width 4D tree mask per decode request")
+        return torch.cat([attn_mask[row, 0, :width] for row, width in enumerate(row_widths)], dim=0)
+
+    @staticmethod
     def _bsnd_tree_attn_mask(attn_mask: torch.Tensor | None, batch_size: int, q_len: int) -> torch.Tensor | None:
         """Use the capture-stable 3D view updated during attention preparation."""
         device = attn_mask.device if attn_mask is not None else torch.device("cpu")
@@ -907,6 +1049,16 @@ class AscendAttentionBackendImpl(AttentionImpl):
             return False
         mask = attn_metadata.attn_mask
         num_tokens = attn_metadata.actual_seq_lengths_q[-1]
+        if self.tree_fa3_enabled and self.tree_ragged_verify:
+            return (
+                not _EXTRA_CTX.is_draft_model
+                and mask is not None
+                and mask.ndim == 2
+                and attn_metadata.num_prefills == 0
+                and attn_metadata.num_decodes > 0
+                and attn_metadata.block_tables is not None
+                and attn_metadata.attn_state != AscendAttentionState.PrefillNoCache
+            )
         return (
             not _EXTRA_CTX.is_draft_model
             and mask is not None
@@ -990,6 +1142,61 @@ class AscendAttentionBackendImpl(AttentionImpl):
             op_kwargs.update(paged_kwargs)
         register_task(operation, op_kwargs, TreeFIAParamProvider(self._layer_name, num_decodes, q_len))
         return output.view(num_tokens, self.num_heads, self.head_size), num_tokens
+
+    def full_graph_tree_fa3(self, query, attn_metadata, output):
+        """Capture target verification with a static-capacity packed tree mask."""
+        num_tokens = attn_metadata.actual_seq_lengths_q[-1]
+        width = tree_batch_width(num_tokens, attn_metadata.num_decodes)
+        row_widths = None
+        if self.tree_ragged_verify:
+            endpoints = attn_metadata.actual_seq_lengths_q[: attn_metadata.num_decodes]
+            starts = [0, *endpoints[:-1]]
+            row_widths = tuple(int(end - start) for start, end in zip(starts, endpoints, strict=True))
+            if any(width <= 0 for width in row_widths) or sum(row_widths) > num_tokens:
+                raise ValueError("Ragged FA3 graph widths exceed the static token capacity")
+            width = self.decode_threshold
+        assert width is not None
+        self._forward_tree_fa3(query, attn_metadata, output, num_tokens, width, row_widths)
+        return output, num_tokens
+
+    def _forward_tree_fa3(self, query, attn_metadata, output, num_tokens, width, row_widths=None):
+        from flash_attn_npu_3 import flash_attn_with_kvcache
+        from vllm_ascend.attention.flash_attention_v3 import _get_window_size
+
+        batch_size = attn_metadata.num_decodes
+        k_cache, v_cache = self.key_cache, self.value_cache
+        if self.use_bnsd_kv_cache:
+            k_cache = k_cache.transpose(1, 2)
+            v_cache = v_cache.transpose(1, 2)
+        if row_widths is None:
+            mask = self._bsnd_tree_attn_mask(attn_metadata.attn_mask, batch_size, width)
+        elif attn_metadata.attn_mask.ndim == 2:
+            mask = attn_metadata.attn_mask
+        else:
+            mask = self._pack_ragged_tree_fa3_mask(attn_metadata.attn_mask, row_widths)
+        mask = mask.reshape(num_tokens, -1).to(torch.int8).contiguous()
+        spec = (
+            self.num_heads, self.num_kv_heads, self.head_size, query.dtype,
+            self.scale, self.logits_soft_cap, self.sliding_window,
+        )
+        result = flash_attn_with_kvcache(
+            query[:num_tokens], k_cache, v_cache,
+            attn_mask=mask,
+            cache_seqlens=attn_metadata.seq_lens_gpu[:batch_size],
+            page_table=attn_metadata.block_tables[:batch_size],
+            cu_seqlens_q=attn_metadata.query_start_loc_gpu[:batch_size + 1],
+            max_seqlen_q=width,
+            softmax_scale=self.scale,
+            causal=False,
+            window_size=_get_window_size(self.sliding_window, False),
+            softcap=self.logits_soft_cap,
+            scheduler_metadata=attn_metadata.fa3_scheduler_metadata[spec],
+            num_splits=0,
+        )
+        if output is not None:
+            output[:num_tokens].copy_(result)
+            return output[:num_tokens]
+        return result
 
     def full_graph_fia_v2(
         self,
@@ -1167,7 +1374,10 @@ class AscendAttentionBackendImpl(AttentionImpl):
                 output[:num_tokens] = attn_output[:num_tokens]
                 return output
             if self._tree_decode_fia_eligible(attn_metadata):
-                attn_output, num_tokens = self.full_graph_tree_fia(query, key, value, attn_metadata, output)
+                if self.tree_fa3_enabled:
+                    attn_output, num_tokens = self.full_graph_tree_fa3(query, attn_metadata, output)
+                else:
+                    attn_output, num_tokens = self.full_graph_tree_fia(query, key, value, attn_metadata, output)
                 output[:num_tokens] = attn_output[:num_tokens]
                 return output
             attn_output, num_tokens = self.full_graph_fia(query, key, value, attn_metadata, output)
@@ -1272,7 +1482,14 @@ class AscendAttentionBackendImpl(AttentionImpl):
             else:
                 has_tree_mask = (
                     attn_metadata.attn_mask is not None
-                    and attn_metadata.attn_mask.ndim == 4
+                    and (
+                        attn_metadata.attn_mask.ndim == 4
+                        or (
+                            attn_metadata.attn_mask.ndim == 2
+                            and self.tree_fa3_enabled
+                            and self.tree_ragged_verify
+                        )
+                    )
                     and tree_spec_enabled()
                     and not _EXTRA_CTX.is_draft_model
                 )
@@ -1366,6 +1583,28 @@ class AscendAttentionBackendImpl(AttentionImpl):
         num_decodes: int,
     ) -> torch.Tensor:
         """Verify every decode row with its ancestor mask in BSND layout."""
+        if self.tree_fa3_enabled:
+            width = tree_batch_width(num_tokens, num_decodes)
+            row_widths = None
+            if self.tree_ragged_verify:
+                endpoints = attn_metadata.actual_seq_lengths_q[:num_decodes]
+                starts = [0, *endpoints[:-1]]
+                row_widths = tuple(int(end - start) for start, end in zip(starts, endpoints, strict=True))
+                if any(width <= 0 for width in row_widths) or sum(row_widths) != num_tokens:
+                    raise ValueError("Ragged FA3 decode widths do not match the packed decode token count")
+                width = self.decode_threshold
+            if width is None and not self.tree_ragged_verify:
+                # Uniform batches can still mix per-request widths when a tree
+                # is truncated by the remaining max-model-length budget near
+                # the end of generation. Fall back to packed per-request widths.
+                endpoints = attn_metadata.actual_seq_lengths_q[:num_decodes]
+                starts = [0, *endpoints[:-1]]
+                row_widths = tuple(int(end - start) for start, end in zip(starts, endpoints, strict=True))
+                if any(row_width <= 0 for row_width in row_widths) or sum(row_widths) != num_tokens:
+                    raise ValueError("Mixed-width tree decode widths do not match the packed decode token count")
+                width = max(row_widths)
+            assert width is not None
+            return self._forward_tree_fa3(query, attn_metadata, None, num_tokens, width, row_widths)
         attn_mask = attn_metadata.attn_mask
         assert attn_mask is not None and attn_mask.ndim == 4
         kv_lens = (
@@ -1615,11 +1854,12 @@ class AscendAttentionBackendImpl(AttentionImpl):
                 return query, key, value, output
             slots = attn_metadata.slot_mapping
             encoder_decoder = self.attn_type == AttentionType.ENCODER_DECODER
-            key_to_cache = key[: attn_metadata.num_actual_tokens] if not encoder_decoder else key
-            value_to_cache = value[: attn_metadata.num_actual_tokens] if not encoder_decoder else value
+            cache_rows = slots.shape[0] if getattr(self, "tree_ragged_verify", False) else attn_metadata.num_actual_tokens
+            key_to_cache = key[:cache_rows] if not encoder_decoder else key
+            value_to_cache = value[:cache_rows] if not encoder_decoder else value
             # quick fix to make sure slots is int32 for cross attention case.
             # see: https://github.com/vllm-project/vllm/blob/ce88756b967c2c5006746a424c15dd59a284ed8c/vllm/model_executor/layers/attention/cross_attention.py#L117
-            slots_to_cache = slots[: attn_metadata.num_actual_tokens] if not encoder_decoder else slots.to(torch.int32)
+            slots_to_cache = slots[:cache_rows] if not encoder_decoder else slots.to(torch.int32)
             DeviceOperator.reshape_and_cache(
                 key=key_to_cache,
                 value=value_to_cache,

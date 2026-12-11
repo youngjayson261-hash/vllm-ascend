@@ -15,6 +15,8 @@
 # limitations under the License.
 # This file is a part of the vllm-ascend project.
 
+import os
+
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any
 
@@ -265,7 +267,14 @@ class AscendTreeMambaHybridModelState(AscendMambaHybridModelState):
             if input_batch.num_draft_tokens_per_req is not None:
                 drafts = input_batch.num_draft_tokens_per_req[:real_reqs]
                 scheduled = input_batch.num_scheduled_tokens[:real_reqs]
-                is_verify = ~is_prefilling_np & (drafts > 0) & (scheduled == drafts + 1) & (scheduled <= tree_slots)
+                root_only_tree = False
+                if input_batch.tree_parents is not None:
+                    from vllm_ascend.ascend_config import get_tree_spec_config
+
+                    tree_config = get_tree_spec_config(self.vllm_config)
+                    root_only_tree = tree_config is not None and tree_config.ragged_verify
+                has_tree_drafts = drafts >= 0 if root_only_tree else drafts > 0
+                is_verify = ~is_prefilling_np & has_tree_drafts & (scheduled == drafts + 1) & (scheduled <= tree_slots)
                 draft_counts[:real_reqs] = np.where(is_verify, drafts, -1)
                 if cudagraph_mode == CUDAGraphMode.FULL and num_reqs > real_reqs and is_verify.all():
                     padding_widths = np.diff(input_batch.query_start_loc_np[: num_reqs + 1])[real_reqs:]
@@ -311,6 +320,49 @@ class AscendTreeMambaHybridModelState(AscendMambaHybridModelState):
             req_ids = input_batch.req_ids
             req_key = req_ids[0] if num_reqs == 1 else tuple(req_ids[:num_reqs])
             self._prepare_shared_gdn_tree(model_specific_metadata, attn_groups, req_key, query_width=width)
+        # Exact-width eager/FULL replay path. The scheduler has already
+        # narrowed every tree request to W_r = 1 + k_r, so packed qsl is the
+        # authoritative geometry. FULL may pad the physical graph to S > T;
+        # shared GDN tables still describe only the real packed T rows.
+        # Ordinary non-tree decode never synthesizes tree metadata.
+        elif (
+            not for_capture
+            and not input_batch.is_dummy
+            and cudagraph_mode in (CUDAGraphMode.NONE, CUDAGraphMode.FULL)
+            and input_batch.num_reqs == num_reqs > 0
+            and input_batch.tree_parents is not None
+            and input_batch.num_draft_tokens_per_req is not None
+            and input_batch.num_tokens <= num_tokens
+            and (
+                cudagraph_mode == CUDAGraphMode.NONE
+                or num_reqs == 1
+                or not self.vllm_config.scheduler_config.async_scheduling
+            )
+            and not is_prefilling_np.any()
+            and input_batch.query_start_loc_np.shape == (num_reqs + 1,)
+            and input_batch.query_start_loc_np[0] == 0
+        ):
+            exact_widths = np.diff(input_batch.query_start_loc_np)
+            exact_drafts = input_batch.num_draft_tokens_per_req[:num_reqs]
+            if (
+                np.all((1 <= exact_widths) & (exact_widths <= tree_slots))
+                and int(exact_widths.sum()) == input_batch.num_tokens
+                and np.all(exact_drafts == exact_widths - 1)
+                # A finishing request may contribute a width-1 row with zero
+                # draft tokens; the GDN builder classifies it as a non-spec
+                # decode row, which violates the shared-tree contract. Only
+                # bind when every row actually carries draft tokens; mixed
+                and np.all(exact_drafts > 0)
+            ):
+                req_ids = input_batch.req_ids
+                req_key = req_ids[0] if num_reqs == 1 else tuple(req_ids[:num_reqs])
+                if os.environ.get("VLLM_ASCEND_TREE_DISABLE_SHARED_GDN") != "1":
+                    self._prepare_shared_gdn_tree(
+                        model_specific_metadata,
+                        attn_groups,
+                        req_key,
+                        query_widths=tuple(int(width) for width in exact_widths),
+                    )
         # Varlen graphs capture evenly split dummy rows (possibly one token
         # each), but must allow the descriptor's full K+1 replay query bound.
         max_query_len = getattr(input_batch, "max_query_len", None)
@@ -455,6 +507,7 @@ class AscendTreeMambaHybridModelState(AscendMambaHybridModelState):
             and path is not None
             and self._tree_num_sampled is not None
             and not self.vllm_config.speculative_config.enforce_eager
+            and os.environ.get("VLLM_ASCEND_TREE_DISABLE_STATE_GRAPHS", "0") != "1"
             and self.vllm_config.compilation_config.cudagraph_mode
             in (CUDAGraphMode.FULL, CUDAGraphMode.FULL_DECODE_ONLY)
         ):
@@ -503,6 +556,7 @@ class AscendTreeMambaHybridModelState(AscendMambaHybridModelState):
         request_id: str | tuple[str, ...],
         *,
         query_width: int | None = None,
+        query_widths: tuple[int, ...] | None = None,
     ) -> None:
         """Create the shared draft-tree geometry before the layer loop.
 
@@ -561,4 +615,5 @@ class AscendTreeMambaHybridModelState(AscendMambaHybridModelState):
             page_batch=page_batch,
             # The tables keep the full capacity; the gear graph reads ``query_width`` rows.
             query_width=query_width,
+            query_widths=query_widths,
         )

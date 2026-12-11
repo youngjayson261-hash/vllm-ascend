@@ -75,6 +75,9 @@ class AttentionMaskBuilder:
         # (source, width, view) of the admitted slot prefix last handed to the
         # tree mask cache.
         self._tree_vis_view: tuple[torch.Tensor, int, torch.Tensor] | None = None
+        self._packed_tree_attn_mask: torch.Tensor | None = None
+        self._packed_tree_mask_views: dict[int, torch.Tensor] = {}
+        self._packed_tree_mask_cache_key: tuple | None = None
 
     def configure_tree_mask(self, max_num_decode: int, query_len: int, kv_len: int) -> None:
         """Pin max mask shape from VllmConfig (capture does not always have it)."""
@@ -241,6 +244,62 @@ class AttentionMaskBuilder:
             num_decode,
             query_len,
             for_capture,
+            seq_lens.data_ptr(),
+        )
+        return attn_mask
+
+    def get_packed_tree_attention_mask(
+        self,
+        tree_visibility: torch.Tensor,
+        seq_lens: torch.Tensor,
+        num_decode: int,
+        num_input_tokens: int,
+        common_attn_metadata,
+    ) -> torch.Tensor:
+        """Return a persistent [S, K] view refreshed outside graph replay."""
+        max_caps = self._tree_spec_caps or _tree_spec_mask_caps()
+        if max_caps is None:
+            raise ValueError("Packed ragged tree masks require configured tree capacities")
+        alloc_s = max_caps[0] * max_caps[1]
+        alloc_kv = max_caps[2]
+        if not 0 < num_input_tokens <= alloc_s:
+            raise ValueError(f"Packed tree mask capacity {num_input_tokens} is outside [1, {alloc_s}]")
+        storage = self._packed_tree_attn_mask
+        if storage is None or alloc_s > storage.shape[0] or alloc_kv > storage.shape[1]:
+            storage = torch.empty(alloc_s, alloc_kv, dtype=torch.bool, device=self.device)
+            self._packed_tree_attn_mask = storage
+            self._packed_tree_mask_views = {}
+            self._packed_tree_mask_cache_key = None
+        attn_mask = self._packed_tree_mask_views.get(num_input_tokens)
+        if attn_mask is None:
+            attn_mask = storage[:num_input_tokens]
+            self._packed_tree_mask_views[num_input_tokens] = attn_mask
+        qsl = common_attn_metadata.query_start_loc
+        cached_key = self._packed_tree_mask_cache_key
+        if (
+            cached_key is not None
+            and cached_key[0] is common_attn_metadata
+            and cached_key[1] is tree_visibility
+            and cached_key[2] is qsl
+            and cached_key[3] == num_decode
+            and cached_key[4] == num_input_tokens
+            and cached_key[5] == seq_lens.data_ptr()
+        ):
+            return attn_mask
+        from vllm_ascend.ops.triton.spec_decode.tree.attention_mask import fill_packed_tree_attention_mask_triton
+
+        fill_packed_tree_attention_mask_triton(
+            attn_mask,
+            tree_visibility[:num_decode],
+            seq_lens[:num_decode],
+            qsl[: num_decode + 1],
+        )
+        self._packed_tree_mask_cache_key = (
+            common_attn_metadata,
+            tree_visibility,
+            qsl,
+            num_decode,
+            num_input_tokens,
             seq_lens.data_ptr(),
         )
         return attn_mask

@@ -1,4 +1,5 @@
-from types import SimpleNamespace
+import sys
+from types import ModuleType, SimpleNamespace
 from unittest.mock import MagicMock, patch
 
 import pytest
@@ -29,6 +30,143 @@ from vllm_ascend.device.utils import FIA_TND_LARGE_HEAD_FALLBACK_HEAD_SIZE
 from vllm_ascend.utils import AscendDeviceType
 
 LARGE_HEAD_PREFILL_PATH = "vllm_ascend.device.utils.npu_large_head_prefill_attention"
+
+
+def test_tree_fa3_scheduler_reuses_capture_storage():
+    builder = object.__new__(AscendAttentionMetadataBuilder)
+    builder.block_size = 128
+    builder.max_num_reqs = 1
+    builder.capture_sizes = {17}
+    builder.fa3_scheduler_buffers = {}
+    spec = (8, 1, 128, torch.bfloat16, 0.1, 0.0, None)
+    builder.fa3_scheduler_specs = {spec}
+    metadata = SimpleNamespace(
+        num_prefills=0,
+        num_decodes=1,
+        block_tables=torch.tensor([[2, 3]], dtype=torch.int32),
+        attn_mask=torch.zeros((1, 1, 17, 128), dtype=torch.bool),
+        actual_seq_lengths_q=[17],
+        query_start_loc_gpu=torch.tensor([0, 17], dtype=torch.int32),
+        seq_lens_gpu=torch.tensor([137], dtype=torch.int32),
+        fa3_scheduler_metadata={},
+    )
+    common = SimpleNamespace(
+        num_input_tokens=17,
+        num_actual_tokens=17,
+        query_start_loc_cpu=torch.tensor([0, 17], dtype=torch.int32),
+    )
+    fake_fa3 = ModuleType("flash_attn_npu_3")
+    fake_fa3.flash_attn_with_kvcache = MagicMock()
+    calls = []
+
+    def scheduler(**kwargs):
+        calls.append(kwargs)
+        size = 16 if len(calls) < 3 else 24
+        return torch.full((size,), len(calls), dtype=torch.uint8)
+
+    fake_fa3.get_scheduler_metadata = scheduler
+    with (
+        patch.object(attn_module, "tree_batch_width", return_value=17),
+        patch.dict(sys.modules, {"flash_attn_npu_3": fake_fa3}),
+    ):
+        builder._prepare_tree_fa3_metadata(metadata, common)
+        first = metadata.fa3_scheduler_metadata[spec]
+        address = first.data_ptr()
+        assert first.tolist() == [1] * 16
+        builder._prepare_tree_fa3_metadata(metadata, common)
+        second = metadata.fa3_scheduler_metadata[spec]
+        assert second.data_ptr() == address
+        assert second.tolist() == [2] * 16
+        with pytest.raises(RuntimeError, match="exceeds graph-stable capacity"):
+            builder._prepare_tree_fa3_metadata(metadata, common)
+    assert calls[0]["max_seqlen_q"] == 17
+    assert calls[0]["max_seqlen_k"] == 256
+    assert calls[0]["causal"] is False
+
+
+def test_tree_fa3_scheduler_accepts_exact_ragged_qsl():
+    builder = object.__new__(AscendAttentionMetadataBuilder)
+    builder.block_size = 128
+    builder.max_num_reqs = 3
+    builder.capture_sizes = set()
+    builder.decode_threshold = 65
+    builder.fa3_scheduler_buffers = {}
+    builder.vllm_config = SimpleNamespace()
+    spec = (8, 1, 128, torch.bfloat16, 0.1, 0.0, None)
+    builder.fa3_scheduler_specs = {spec}
+    qsl = torch.tensor([0, 5, 14, 31], dtype=torch.int32)
+    metadata = SimpleNamespace(
+        num_prefills=1,
+        num_decodes=3,
+        num_decode_tokens=31,
+        block_tables=torch.tensor([[2, 3], [4, 5], [6, 7]], dtype=torch.int32),
+        attn_mask=torch.zeros((1, 1, 31, 128), dtype=torch.bool),
+        actual_seq_lengths_q=[5, 9, 17, 100],
+        max_query_len=100,
+        query_start_loc_gpu=qsl,
+        seq_lens_gpu=torch.tensor([137, 149, 163], dtype=torch.int32),
+        fa3_scheduler_metadata={},
+    )
+    common = SimpleNamespace(
+        num_input_tokens=100,
+        num_actual_tokens=100,
+        query_start_loc_cpu=torch.tensor([0, 5, 14, 31, 100], dtype=torch.int32),
+    )
+    fake_fa3 = ModuleType("flash_attn_npu_3")
+    fake_fa3.flash_attn_with_kvcache = MagicMock()
+    calls = []
+
+    def scheduler(**kwargs):
+        calls.append(kwargs)
+        return torch.zeros(16, dtype=torch.uint8)
+
+    fake_fa3.get_scheduler_metadata = scheduler
+    with (
+        patch.object(attn_module, "tree_batch_width", return_value=None),
+        patch.object(attn_module, "get_tree_spec_config", return_value=SimpleNamespace(ragged_verify=True)),
+        patch.dict(sys.modules, {"flash_attn_npu_3": fake_fa3}),
+    ):
+        builder._prepare_tree_fa3_metadata(metadata, common)
+    assert spec in metadata.fa3_scheduler_metadata
+    assert calls[0]["max_seqlen_q"] == 65
+    assert calls[0]["cu_seqlens_q"].data_ptr() == qsl.data_ptr()
+    assert torch.equal(calls[0]["cu_seqlens_q"], qsl)
+
+
+def test_packed_ragged_tree_fa3_mask():
+    mask = torch.zeros((3, 1, 65, 4), dtype=torch.int8)
+    mask[0, 0] = 1
+    mask[1, 0] = 2
+    mask[2, 0] = 3
+    packed = AscendAttentionBackendImpl._pack_ragged_tree_fa3_mask(mask, (5, 9, 17))
+    assert packed.shape == (31, 4)
+    assert packed[:, 0].tolist() == [1] * 5 + [2] * 9 + [3] * 17
+
+
+def test_ragged_fa3_full_graph_uses_static_width_and_packed_mask():
+    impl = object.__new__(AscendAttentionBackendImpl)
+    impl.tree_fa3_enabled = True
+    impl.tree_ragged_verify = True
+    impl.decode_threshold = 65
+    metadata = SimpleNamespace(
+        actual_seq_lengths_q=[1, 18, 83],
+        num_decodes=3,
+        num_prefills=0,
+        block_tables=torch.zeros((3, 2), dtype=torch.int32),
+        attn_mask=torch.zeros((128, 256), dtype=torch.int8),
+        attn_state=attn_module.AscendAttentionState.DecodeOnly,
+    )
+    query = torch.empty((128, 1, 1))
+    output = torch.empty_like(query)
+    with (
+        patch.object(attn_module, "tree_spec_enabled", return_value=True),
+        patch.object(attn_module, "_EXTRA_CTX") as extra_ctx,
+        patch.object(impl, "_forward_tree_fa3", return_value=(output, 83)) as forward,
+    ):
+        extra_ctx.is_draft_model = False
+        assert impl._tree_decode_fia_eligible(metadata)
+        impl.full_graph_tree_fa3(query, metadata, output)
+    assert forward.call_args.args[3:] == (83, 65, (1, 17, 65))
 
 
 class TestAttentionGraphHelpers(TestBase):
@@ -615,6 +753,25 @@ class TestAscendAttentionBackendImpl(TestBase):
         self.assertIs(call_kwargs["key_cache"], key_cache)
         self.assertIs(call_kwargs["value_cache"], value_cache)
         self.assertTrue(call_kwargs["use_bnsd"])
+
+    def test_ragged_fa3_cache_write_keeps_static_capacity(self):
+        self.impl.tree_ragged_verify = True
+        query = torch.empty(6, 8, 64)
+        key = torch.randn(6, 8, 64)
+        value = torch.randn(6, 8, 64)
+        output = torch.empty_like(query)
+        metadata = MagicMock()
+        metadata.slot_mapping = torch.tensor([10, 11, 12, 13, -1, -1])
+        metadata.num_actual_tokens = 4
+        with (
+            patch("vllm_ascend.attention.attention_v1.DeviceOperator.reshape_and_cache") as reshape_and_cache,
+            patch("vllm_ascend.attention.attention_v1.notify_kv_cache_written"),
+        ):
+            self.impl.reshape_and_cache(query, key, value, (torch.empty(0), torch.empty(0)), metadata, output)
+        kwargs = reshape_and_cache.call_args.kwargs
+        assert kwargs["key"].shape[0] == 6
+        assert kwargs["value"].shape[0] == 6
+        assert kwargs["slot_mapping"].tolist() == [10, 11, 12, 13, -1, -1]
 
     def test_hnd_do_kv_cache_update_passes_bnsd_to_device_operator(self):
         self.impl.use_bnsd_kv_cache = True

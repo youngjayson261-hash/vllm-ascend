@@ -238,31 +238,10 @@ def _pack_tree_rows_to_tokens(
     row_widths: torch.Tensor,
     slots: int,
 ) -> torch.Tensor:
-    """Pack a ``[rows, slots]`` tree table into token-major order.
+    """Compatibility wrapper for the shared token-packing implementation."""
+    from vllm_ascend.worker.v2.spec_decode.tree.state_rollback import pack_tree_rows_to_tokens
 
-    The recurrent kernel reads ``ssm_state_indices`` and ``init_state_indices``
-    by global token offset (``ssmStateIndicesGm_.GetValue(seq_i)`` in
-    ``csrc/attention/recurrent_gated_delta_rule``), while the tree tables are
-    indexed as ``[row, node]``. Every row normally verifies the full
-    ``1 + budget = slots`` tokens, but the scheduler truncates the draft of a
-    request near ``max_model_len`` and the tree search can run out of candidates,
-    so the rows have to be laid out back to back: token ``p`` of the step takes
-    node ``p - start(row)`` of its row. The result keeps the ``[rows, slots]``
-    shape because the op receives ``reshape(-1)``, and only the slots past the
-    packed tokens hold ``NULL_BLOCK_ID`` -- the kernel never reaches them.
-    """
-    rows = table.shape[0]
-    widths = row_widths.to(device=table.device, dtype=torch.long).reshape(-1)
-    if widths.numel() != rows:
-        raise ValueError(f"got {widths.numel()} row widths for {rows} tree rows.")
-    starts = torch.cumsum(widths, dim=0) - widths
-    ends = starts + widths
-    positions = torch.arange(rows * slots, device=table.device)
-    token_rows = (positions.unsqueeze(1) >= ends.unsqueeze(0)).sum(dim=1).clamp(max=rows - 1)
-    token_cols = (positions - starts[token_rows]).clamp(max=slots - 1)
-    packed = table.reshape(-1).index_select(0, token_rows * slots + token_cols)
-    packed = packed.masked_fill(positions >= ends[-1], NULL_BLOCK_ID)
-    return packed.view(rows, slots)
+    return pack_tree_rows_to_tokens(table, row_widths, slots)
 
 
 @dataclass
@@ -1469,22 +1448,43 @@ class AscendGDNAttentionMetadataBuilder(GDNAttentionMetadataBuilder):
                 # than the tree width, see _build_tree_init_state_indices.
                 spec_row_widths = query_lens_cpu[spec_sequence_masks_cpu]
                 if shared_gdn_tree is not None:
-                    # Complete uniform rows already have token-major order.
-                    # Share logical columns/windows and bind this group's pages.
+                    # Packed rows already have token-major order. Uniform gears
+                    # keep their scalar contract; exact ragged steps compare the
+                    # complete host-side width vector without a device sync.
+                    if shared_gdn_tree.query_widths is None:
+                        widths_match = (
+                            1 <= shared_gdn_tree.width <= shared_gdn_tree.slots
+                            and (spec_row_widths.numpy() == shared_gdn_tree.width).all()
+                        )
+                    else:
+                        widths_match = tuple(spec_row_widths.tolist()) == shared_gdn_tree.query_widths
                     if (
                         self.spec_tree_slots != shared_gdn_tree.slots
                         or self.spec_conv_width != shared_gdn_tree.conv_width
-                        or not 1 <= shared_gdn_tree.width <= shared_gdn_tree.slots
                         or graph_request_count != shared_gdn_tree.rows
                         or num_spec_decodes != shared_gdn_tree.rows
                         or num_prefills != 0
                         or num_decodes != 0
-                        or not (spec_row_widths.numpy() == shared_gdn_tree.width).all()
+                        or not widths_match
                     ):
                         raise ValueError("shared GDN tree metadata requires complete speculative tree rows")
                     spec_init_state_indices = shared_gdn_tree.bind_init_state_indices(spec_state_indices_tensor)
                     spec_conv_window_rows = shared_gdn_tree.conv_window_rows
                     spec_conv_prefix_src = shared_gdn_tree.conv_prefix_src
+                    if shared_gdn_tree.query_widths is not None and spec_init_state_indices is not None:
+                        # Exact ragged uses the same packed state tables for
+                        # convolution and indexed verification. Pack exactly
+                        # once, here at the common metadata boundary.
+                        spec_state_indices_tensor = _pack_tree_rows_to_tokens(
+                            spec_state_indices_tensor,
+                            spec_row_widths,
+                            spec_state_indices_tensor.shape[1],
+                        )
+                        spec_init_state_indices = _pack_tree_rows_to_tokens(
+                            spec_init_state_indices,
+                            spec_row_widths,
+                            spec_init_state_indices.shape[1],
+                        )
                 else:
                     spec_init_state_indices = self._build_tree_init_state_indices(
                         spec_state_indices_tensor,
@@ -1962,6 +1962,11 @@ class AscendGDNHostMetadataBuilder(AscendGDNAttentionMetadataBuilder):
         draft_widths_cpu: torch.Tensor | None,
         num_actual_reqs: int | None,
     ) -> bool:
+        # Only uniform trees have the single-width layout required by this
+        # cache. Ragged trees must take the packed builder below; asking for
+        # tree.width here is invalid and uniform qsl/draft checks do not apply.
+        if tree.query_widths is not None:
+            return False
         # The producer supplies shared topology only for complete uniform FULL
         # decode. Other users of build(), including capture, may call it directly.
         return (

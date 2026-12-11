@@ -2092,7 +2092,7 @@ def test_checkpoint_rows_match_non_spec_prefill_inputs(speculative):
 _GEAR_SLOTS = 65
 
 
-def _make_shared_tree(query_width, *, num_nodes=16, accepted=3, rows=1):
+def _make_shared_tree(query_width, *, num_nodes=16, accepted=3, rows=1, query_widths=None):
     from vllm_ascend.worker.v2.spec_decode.tree.shared_metadata import SharedGDNTreeMetadata
 
     budget = _GEAR_SLOTS - 1
@@ -2106,6 +2106,7 @@ def _make_shared_tree(query_width, *, num_nodes=16, accepted=3, rows=1):
         3,
         request_id="req-gear" if rows == 1 else tuple(f"req-gear-{i}" for i in range(rows)),
         query_width=query_width,
+        query_widths=query_widths,
     )
 
 
@@ -2180,6 +2181,31 @@ def test_shared_gdn_tree_binds_plan_at_the_gear_width(width):
     assert explicit.actual_seq_lengths.tolist() == [0, _GEAR_SLOTS]
 
 
+def test_shared_gdn_tree_binds_exact_ragged_plan():
+    from vllm_ascend.worker.v2.spec_decode.tree.state_rollback import compute_tree_verify_plan
+
+    widths = torch.tensor([5, 9, 17], dtype=torch.int32)
+    tree = _make_shared_tree(None, rows=3, query_widths=(5, 9, 17))
+    state = torch.arange(3 * _GEAR_SLOTS, dtype=torch.int32).view(3, _GEAR_SLOTS)
+    init = state + 1000
+    from vllm_ascend.ops.gdn_attn_builder import _pack_tree_rows_to_tokens
+
+    packed_state = _pack_tree_rows_to_tokens(state, widths, _GEAR_SLOTS)
+    packed_init = _pack_tree_rows_to_tokens(init, widths, _GEAR_SLOTS)
+    plan = tree.bind_plan(packed_state, packed_init)
+    expected = compute_tree_verify_plan(widths, packed_state, packed_init, scratch_base=31)
+    assert torch.equal(plan.token_indices, expected.token_indices)
+    assert torch.equal(plan.state_indices, expected.state_indices)
+    assert torch.equal(plan.init_state_indices, expected.init_state_indices)
+    assert torch.equal(plan.out_indices, expected.out_indices)
+    assert torch.equal(plan.actual_seq_lengths, expected.actual_seq_lengths)
+    with pytest.raises(ValueError, match="no single query width"):
+        _ = tree.width
+    for bad in ((5, 9), (0, 9, 17), (5, 9, 66)):
+        with pytest.raises(ValueError):
+            _make_shared_tree(None, rows=3, query_widths=bad)
+
+
 def test_shared_gdn_tree_width_defaults_to_capacity_and_is_validated():
     full = _make_shared_tree(None)
     assert full.query_width is None
@@ -2196,6 +2222,27 @@ def test_shared_gdn_tree_width_defaults_to_capacity_and_is_validated():
     with pytest.raises(ValueError):
         # State tables must still carry the full capacity.
         narrow.bind_plan(state[:, :17], state[:, :17])
+
+
+def test_ragged_shared_tree_never_uses_uniform_full_tree_reuse():
+    builder = _make_gear_builder()
+    common = create_common_attn_metadata(
+        batch_spec=BatchSpec(seq_lens=[100] * 3, query_lens=[5, 9, 17]),
+        block_size=16,
+        device=torch.device("cpu"),
+    )
+    common.block_table_tensor = torch.arange(
+        10, 10 + 3 * _GEAR_SLOTS, dtype=torch.int32
+    ).view(3, _GEAR_SLOTS)
+    tree = _make_shared_tree(None, rows=3, query_widths=(5, 9, 17))
+
+    assert not builder._can_reuse_full_tree_metadata(
+        common,
+        tree,
+        torch.tensor([3, 3, 3], dtype=torch.int32),
+        torch.tensor([4, 8, 16], dtype=torch.int32),
+        3,
+    )
 
 
 def test_full_tree_metadata_requires_matching_gear_width():
@@ -2333,3 +2380,28 @@ def test_gear_width_rebind_matches_a_from_scratch_build(monkeypatch):
     assert builder.full_tree_width_verify_checks == 1
 
 
+
+def test_full_graph_unpadded_spec_metadata_uses_stable_buffers():
+    builder = _make_builder(
+        device=torch.device("cpu"),
+        num_heads=32,
+        num_speculative_tokens=3,
+        cudagraph_mode=CUDAGraphMode.FULL_DECODE_ONLY,
+    )
+    common = create_common_attn_metadata(
+        BatchSpec(seq_lens=[16, 16], query_lens=[4, 4]),
+        block_size=16,
+        device=torch.device("cpu"),
+    )
+    common.is_prefilling.zero_()
+    metadata = builder.build(
+        0,
+        common,
+        num_actual_reqs=2,
+        num_accepted_tokens=torch.tensor([2, 2], dtype=torch.int32),
+        num_decode_draft_tokens_cpu=torch.tensor([3, 3], dtype=torch.int32),
+    )
+    conv = metadata.spec_decode_metadata.spec_causal_conv1d
+    assert metadata.spec_state_indices_tensor.data_ptr() == builder.spec_state_indices_tensor.data_ptr()
+    assert conv.query_start_loc.data_ptr() == builder.spec_query_start_loc.data_ptr()
+    assert conv.num_accepted_tokens.data_ptr() == builder.num_accepted_tokens.data_ptr()

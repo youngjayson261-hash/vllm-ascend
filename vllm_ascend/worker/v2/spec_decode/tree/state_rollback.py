@@ -36,6 +36,7 @@ its parent's page and writes its own, both indexed by the same slot table.
 from dataclasses import dataclass
 
 import torch
+from vllm.v1.attention.backends.utils import NULL_BLOCK_ID
 
 # Keep the existing graph layouts: direct verification for small trees and
 # fixed-width indexed verification for wider trees.
@@ -485,6 +486,26 @@ def allocate_tree_verify_plan_buffers(slots: int, rows: int, device: torch.devic
         out_indices=torch.empty(cells, dtype=torch.long, device=device),
         actual_seq_lengths=torch.empty(rows + 1, dtype=torch.int32, device=device),
     )
+
+
+def pack_tree_rows_to_tokens(
+    table: torch.Tensor,
+    row_widths: torch.Tensor,
+    slots: int,
+) -> torch.Tensor:
+    """Pack full [rows, slots] tree pages into request-major token order."""
+    rows = table.shape[0]
+    widths = row_widths.to(device=table.device, dtype=torch.long).reshape(-1)
+    if widths.numel() != rows:
+        raise ValueError(f"got {widths.numel()} row widths for {rows} tree rows.")
+    starts = torch.cumsum(widths, dim=0) - widths
+    ends = starts + widths
+    positions = torch.arange(rows * slots, device=table.device)
+    token_rows = (positions.unsqueeze(1) >= ends.unsqueeze(0)).sum(dim=1).clamp(max=rows - 1)
+    token_cols = (positions - starts[token_rows]).clamp(max=slots - 1)
+    packed = table.reshape(-1).index_select(0, token_rows * slots + token_cols)
+    packed = packed.masked_fill(positions >= ends[-1], NULL_BLOCK_ID)
+    return packed.view(rows, slots)
 
 
 def compute_tree_verify_plan(

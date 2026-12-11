@@ -1,3 +1,5 @@
+import os
+
 import torch
 from vllm.logger import init_logger
 
@@ -80,7 +82,11 @@ class TreeKVCacheCompactor:
         if num_reqs == 0:
             return
         self._groups = self.bind_groups(self, num_reqs)
-        graph = self._graphs.get(num_reqs)
+        graph = (
+            None
+            if os.environ.get("VLLM_ASCEND_TREE_DISABLE_KV_COMPACT_GRAPHS", "0") == "1"
+            else self._graphs.get(num_reqs)
+        )
         if graph is not None:
             graph.replay()
         else:

@@ -26,12 +26,20 @@ class _Fill:
 
     def __init__(self):
         self.calls = []
+        self.packed_calls = []
 
     def __call__(self, attn_mask, visibility, root_kv_positions):
         self.calls.append((tuple(attn_mask.shape), tuple(visibility.shape), int(root_kv_positions[0])))
         width = visibility.shape[-1]
         # Row 0 is the root; the admitted slot rows follow it.
         attn_mask[:, :, 1 : 1 + width, :width].copy_(visibility.unsqueeze(1))
+
+    def packed(self, attn_mask, visibility, seq_lens, query_start_loc):
+        self.packed_calls.append((tuple(attn_mask.shape), query_start_loc.tolist()))
+        attn_mask.fill_(True)
+        for req in range(visibility.shape[0]):
+            start, end = query_start_loc[req : req + 2].tolist()
+            attn_mask[start:end].fill_(False)
 
 
 def _load_path(name, path):
@@ -65,6 +73,7 @@ def _stub_modules(fill):
     ascend.ops.triton.spec_decode.tree = ModuleType("vllm_ascend.ops.triton.spec_decode.tree")
     fill_module = ModuleType("vllm_ascend.ops.triton.spec_decode.tree.attention_mask")
     fill_module.fill_tree_attention_mask_triton = fill
+    fill_module.fill_packed_tree_attention_mask_triton = fill.packed
     return {
         "vllm": vllm,
         "vllm.config": vllm.config,
@@ -171,6 +180,46 @@ class TestTreeMaskGroupReuse(unittest.TestCase):
         self.assertIsNot(narrow(self.source, 32), view)
         other = self.source.clone()
         self.assertIsNot(narrow(other, 16), view)
+
+    def test_packed_mask_reuses_capacity_view_and_blocks_tail_on_every_step(self):
+        self.builder.configure_tree_mask(3, _FULL, 256)
+        visibility = self.source.expand(3, -1, -1).clone()
+        seq_lens = torch.tensor([100, 200, 300])
+        common = SimpleNamespace(query_start_loc=torch.tensor([0, 1, 18, 83]))
+        masks = [
+            self.builder.get_packed_tree_attention_mask(visibility, seq_lens, 3, 128, common)
+            for _ in range(4)
+        ]
+        self.assertEqual(len(self.fill.packed_calls), 1)
+        self.assertEqual(masks[0].shape, (128, 256))
+        self.assertTrue(all(mask.data_ptr() == masks[0].data_ptr() for mask in masks))
+        self.assertTrue(masks[0][83:].all())
+        next_common = SimpleNamespace(query_start_loc=torch.tensor([0, 6, 13, 26]))
+        next_mask = self.builder.get_packed_tree_attention_mask(~visibility, seq_lens, 3, 128, next_common)
+        self.assertIs(next_mask, masks[0])
+        self.assertEqual(len(self.fill.packed_calls), 2)
+        self.assertTrue(next_mask[26:].all())
+
+        # Graph replay keeps the same static qsl allocation. Its in-place
+        # update must invalidate the cache even though object identity and
+        # data_ptr stay unchanged.
+        next_common.query_start_loc.copy_(torch.tensor([0, 2, 4, 8]))
+        third_common = SimpleNamespace(query_start_loc=next_common.query_start_loc)
+        third_mask = self.builder.get_packed_tree_attention_mask(visibility, seq_lens, 3, 128, third_common)
+        self.assertIs(third_mask, masks[0])
+        self.assertEqual(len(self.fill.packed_calls), 3)
+        self.assertEqual(self.fill.packed_calls[-1][1], [0, 2, 4, 8])
+        self.assertTrue(third_mask[8:].all())
+
+    def test_packed_mask_accepts_inference_tensors(self):
+        self.builder.configure_tree_mask(1, _FULL, 256)
+        with torch.inference_mode():
+            visibility = self.source.clone()
+            seq_lens = torch.tensor([100])
+            common = SimpleNamespace(query_start_loc=torch.tensor([0, 17]))
+            mask = self.builder.get_packed_tree_attention_mask(visibility, seq_lens, 1, 32, common)
+            self.assertEqual(len(self.fill.packed_calls), 1)
+            self.assertTrue(mask[17:].all())
 
 
 if __name__ == "__main__":

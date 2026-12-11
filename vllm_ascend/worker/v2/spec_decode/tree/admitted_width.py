@@ -26,7 +26,7 @@ from __future__ import annotations
 import copy
 from collections import Counter
 from collections.abc import Mapping, Sequence
-from dataclasses import replace
+from dataclasses import dataclass, replace
 from itertools import groupby
 from typing import Any
 
@@ -120,6 +120,34 @@ def gear_capture_descs(descs: Sequence[Any], sizes: Sequence[int], query_len: in
     return sorted(dict.fromkeys(out), key=lambda d: d.num_tokens, reverse=True)
 
 
+def ragged_capture_descs(descs: Sequence[Any], sizes: Sequence[int], query_len: int, max_num_reqs: int) -> list[Any]:
+    """Capture fixed-request, static-capacity graphs for exact ragged steps.
+
+    Full-width uniform descriptors remain available as the conservative
+    fallback. Ragged descriptors target exactly ``max_num_reqs`` requests;
+    runtime dispatch rejects smaller request batches instead of padding them
+    into a different tree topology.
+    """
+    out = [tree for _, tree in full_width_remap(descs, query_len, max_num_reqs) if tree.num_ubatches == 1]
+    templates: dict[tuple[int, int | None], Any] = {}
+    for desc in descs:
+        if desc.num_ubatches == 1:
+            templates.setdefault((desc.num_active_loras, desc.max_query_len), desc)
+    capacities = sorted({int(s) for s in sizes if max_num_reqs <= int(s) <= max_num_reqs * query_len})
+    out.extend(
+        replace(
+            template,
+            num_tokens=num_tokens,
+            num_reqs=max_num_reqs,
+            uniform_token_count=None,
+            max_query_len=query_len,
+        )
+        for template in templates.values()
+        for num_tokens in capacities
+    )
+    return sorted(dict.fromkeys(out), key=lambda d: d.num_tokens, reverse=True)
+
+
 def served_gears(descs: Sequence[Any], query_len: int, max_num_reqs: int) -> tuple[int, ...]:
     """Gear widths the captured graphs can serve for every batch size.
 
@@ -157,7 +185,7 @@ def token_keyed_candidates(descs: Sequence[Any], lora_cases: Sequence[int]) -> d
         start = 0
         sorted_descs = sorted(
             (d for d in descs if d.num_active_loras == lora),
-            key=lambda d: (d.num_tokens, d.num_reqs),
+            key=lambda d: (d.num_tokens, d.num_reqs, d.uniform_token_count is None),
         )
         for num_tokens, group in groupby(sorted_descs, key=lambda d: d.num_tokens):
             matching = list(group)
@@ -165,6 +193,63 @@ def token_keyed_candidates(descs: Sequence[Any], lora_cases: Sequence[int]) -> d
                 table.setdefault((i, lora), []).extend(matching)
             start = num_tokens + 1
     return table
+
+
+@dataclass(frozen=True)
+class VerifyWidthPlan:
+    """Exact per-request verification widths in scheduler request order."""
+
+    req_ids: tuple[str, ...]
+    widths: tuple[int, ...]
+    total_tokens: int
+    max_width: int
+
+    @property
+    def query_start_loc(self) -> tuple[int, ...]:
+        starts = [0]
+        for width in self.widths:
+            starts.append(starts[-1] + width)
+        return tuple(starts)
+
+    @property
+    def uniform_width(self) -> int | None:
+        return self.widths[0] if self.widths and all(width == self.widths[0] for width in self.widths) else None
+
+    @property
+    def is_ragged(self) -> bool:
+        return self.uniform_width is None
+
+
+def resolve_width_plan(
+    scheduler_output: Any,
+    admitted: Mapping[str, int],
+    *,
+    budget: int,
+) -> VerifyWidthPlan | None:
+    """Resolve exact ``1 + k`` widths without per-request gear rounding.
+
+    Unsupported prefill/truncated/unknown-admission batches retain the legacy
+    path. An admitted count outside ``[0, budget]`` is a contract violation and
+    fails fast instead of silently verifying a different tree.
+    """
+    num_tokens = scheduler_output.num_scheduled_tokens
+    drafts = scheduler_output.scheduled_spec_decode_tokens
+    if not num_tokens or not drafts:
+        return None
+    full = budget + 1
+    req_ids: list[str] = []
+    widths: list[int] = []
+    for req_id, scheduled in num_tokens.items():
+        if scheduled != full or len(drafts.get(req_id, ())) != budget or req_id not in admitted:
+            return None
+        count = admitted[req_id]
+        if not 0 <= count <= budget:
+            raise ValueError(f"admitted count for {req_id!r} must lie in [0, {budget}], got {count}")
+        req_ids.append(req_id)
+        widths.append(1 + count)
+    if all(width == full for width in widths):
+        return None
+    return VerifyWidthPlan(tuple(req_ids), tuple(widths), sum(widths), max(widths))
 
 
 def resolve_narrowed_width(
@@ -215,6 +300,21 @@ def narrow_scheduler_output(scheduler_output: Any, width: int, *, budget: int) -
     narrowed.total_num_scheduled_tokens = width * len(narrowed.num_scheduled_tokens)
     narrowed.scheduled_spec_decode_tokens = {
         req_id: [-1] * (width - 1) for req_id in scheduler_output.scheduled_spec_decode_tokens
+    }
+    return narrowed
+
+
+def narrow_scheduler_output_to_plan(scheduler_output: Any, plan: VerifyWidthPlan, *, budget: int) -> Any:
+    """Shallow-copy a scheduler output using exact per-request widths."""
+    if tuple(scheduler_output.num_scheduled_tokens) != plan.req_ids:
+        raise ValueError("VerifyWidthPlan request order does not match the scheduler output")
+    if len(plan.widths) != len(plan.req_ids) or any(not 1 <= width <= budget + 1 for width in plan.widths):
+        raise ValueError("VerifyWidthPlan contains an invalid verification width")
+    narrowed = copy.copy(scheduler_output)
+    narrowed.num_scheduled_tokens = dict(zip(plan.req_ids, plan.widths, strict=True))
+    narrowed.total_num_scheduled_tokens = plan.total_tokens
+    narrowed.scheduled_spec_decode_tokens = {
+        req_id: [-1] * (width - 1) for req_id, width in zip(plan.req_ids, plan.widths, strict=True)
     }
     return narrowed
 

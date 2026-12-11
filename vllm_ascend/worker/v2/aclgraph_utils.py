@@ -16,6 +16,8 @@
 # limitations under the License.
 # This file is a part of the vllm-ascend project.
 #
+import os
+
 from collections.abc import Callable, Mapping
 from contextlib import contextmanager
 from typing import Any
@@ -36,6 +38,7 @@ from vllm.v1.worker.gpu.model_states.interface import ModelState
 from vllm.v1.worker.gpu.ubatch_utils import UBatchRunner
 from vllm.v1.worker.utils import AttentionGroup
 
+from vllm_ascend.ascend_config import get_tree_spec_config
 from vllm_ascend.ascend_forward_context import _EXTRA_CTX
 from vllm_ascend.attention.tree_spec import register_tree_query_widths
 from vllm_ascend.compilation.acl_graph import (
@@ -52,6 +55,7 @@ from vllm_ascend.utils import use_updatable_graph, vllm_version_is
 from vllm_ascend.worker.v2.spec_decode.tree.admitted_width import (
     full_width_remap,
     gear_capture_descs,
+    ragged_capture_descs,
     served_gears,
     token_keyed_candidates,
 )
@@ -113,6 +117,10 @@ class ModelAclGraphManager(ModelCudaGraphManager):
             varlen_decode=varlen_decode,
             ubatch_runner=ubatch_runner,
         )
+        tree_config = get_tree_spec_config(vllm_config)
+        self._exact_ragged_tree_graphs = bool(
+            tree_config is not None and tree_config.ragged_verify and tree_config.tau > 0
+        )
         self.breakable_cg_runner: BreakableACLGraphWrapper | None = None
         self.model_runner = model_runner
         self.update_stream = self.model_runner.update_stream
@@ -141,9 +149,76 @@ class ModelAclGraphManager(ModelCudaGraphManager):
             self.max_num_reqs,
         )
 
+    def dispatch(
+        self,
+        num_reqs: int,
+        num_tokens: int,
+        uniform_token_count: int | None,
+        num_active_loras: int,
+        max_query_len: int | None = None,
+    ) -> BatchExecutionDescriptor:
+        # Diagnostic only: identify a real ragged FULL step before counting it.
+        # Prefill, uniform decode and mismatched-R fallbacks must not shift the
+        # generation-step index used by controlled capacity experiments.
+        actual_num_tokens = num_tokens
+        desc = super().dispatch(num_reqs, num_tokens, uniform_token_count, num_active_loras, max_query_len)
+        is_exact_ragged = (
+            getattr(self, "_exact_ragged_tree_graphs", False)
+            and uniform_token_count is None
+            and desc.cg_mode == CUDAGraphMode.FULL
+            and desc.uniform_token_count is None
+            and desc.num_reqs == num_reqs
+        )
+        replay_capacity = int(os.environ.get("VLLM_ASCEND_TREE_DEBUG_REPLAY_CAPACITY", "0"))
+        if replay_capacity > 0 and is_exact_ragged:
+            dispatch_step = getattr(self, "_debug_ragged_dispatch_step", 0)
+            self._debug_ragged_dispatch_step = dispatch_step + 1
+            unpinned_step = int(os.environ.get("VLLM_ASCEND_TREE_DEBUG_UNPINNED_STEP", "-1"))
+            unpinned_min = int(os.environ.get("VLLM_ASCEND_TREE_DEBUG_UNPINNED_MIN_STEP", "-1"))
+            unpinned_max = int(os.environ.get("VLLM_ASCEND_TREE_DEBUG_UNPINNED_MAX_STEP", "-1"))
+            in_unpinned_range = (
+                (unpinned_min >= 0 or unpinned_max >= 0)
+                and dispatch_step >= max(0, unpinned_min)
+                and (unpinned_max < 0 or dispatch_step <= unpinned_max)
+            )
+            unpinned_steps_env = os.environ.get("VLLM_ASCEND_TREE_DEBUG_UNPINNED_STEPS", "")
+            unpinned_steps = {
+                int(part.strip())
+                for part in unpinned_steps_env.split(",")
+                if part.strip().lstrip("-").isdigit()
+            }
+            unpinned = (
+                dispatch_step == unpinned_step
+                or in_unpinned_range
+                or dispatch_step in unpinned_steps
+            )
+            if not unpinned and actual_num_tokens <= replay_capacity and desc.num_tokens != replay_capacity:
+                desc = super().dispatch(
+                    num_reqs, replay_capacity, uniform_token_count, num_active_loras, max_query_len
+                )
+            elif unpinned:
+                logger.info(
+                    "debug ragged capacity excursion: step=%s actual_tokens=%s pinned_capacity=%s",
+                    dispatch_step,
+                    actual_num_tokens,
+                    replay_capacity,
+                )
+        if (
+            getattr(self, "_exact_ragged_tree_graphs", False)
+            and desc.cg_mode == CUDAGraphMode.FULL
+            and desc.uniform_token_count is None
+            and (uniform_token_count is not None or desc.num_reqs != num_reqs)
+        ):
+            return BatchExecutionDescriptor(
+                cg_mode=CUDAGraphMode.NONE,
+                num_tokens=actual_num_tokens,
+                num_reqs=num_reqs,
+                num_active_loras=num_active_loras,
+            )
+        return desc
+
     def _init_candidates(self) -> None:
         super()._init_candidates()
-        from vllm_ascend.ascend_config import get_tree_spec_config
         from vllm_ascend.worker.v2.spec_decode.tree.shape import TreeShape
 
         tree_shape = TreeShape.from_config(self.vllm_config)
@@ -155,7 +230,24 @@ class ModelAclGraphManager(ModelCudaGraphManager):
         # in the graph. Separate decode routines are already request-shaped.
         query_len = tree_shape.target_verification_width
         self._capture_descs.pop(CUDAGraphMode.PIECEWISE, None)
-        if (tree_config := get_tree_spec_config(self.vllm_config)) is not None and tree_config.tau > 0:
+        if (
+            (tree_config := get_tree_spec_config(self.vllm_config)) is not None
+            and tree_config.ragged_verify
+            and tree_config.tau > 0
+        ):
+            descs = ragged_capture_descs(
+                self._capture_descs.get(CUDAGraphMode.FULL, ()),
+                self.compilation_config.cudagraph_capture_sizes or (),
+                query_len,
+                self.max_num_reqs,
+            )
+            self._capture_descs[CUDAGraphMode.FULL] = descs
+            if (decode_descs := getattr(self, "_decode_descs", None)) is not None:
+                decode_descs.clear()
+            self._candidates = token_keyed_candidates(descs, self.lora_capture_cases)
+            register_tree_query_widths([query_len, *(d.uniform_token_count for d in descs if d.uniform_token_count)])
+            return
+        if tree_config is not None and tree_config.tau > 0:
             # A tau-pruned tree only needs the rows of its admitted nodes, so
             # every capture size is also captured as a narrower gear: one graph
             # per (size, gear) that splits the size into uniform requests. The
@@ -221,6 +313,8 @@ class ModelAclGraphManager(ModelCudaGraphManager):
         finally:
             if metadata is not None:
                 metadata.finish_replay()
+            if os.environ.get("VLLM_ASCEND_TREE_DEBUG_SYNC_REPLAY", "0") == "1":
+                torch.npu.synchronize()
 
     def _graph_relay(self, attn_backend, desc, num_tokens, attn_metadata):
         self.update_stream.wait_stream(torch.npu.current_stream())

@@ -10,6 +10,7 @@ from vllm_ascend.worker.v2.spec_decode.tree.state_rollback import (
     TreeVerifyPlan,
     compute_tree_conv_rows,
     compute_tree_prefix_source,
+    compute_tree_verify_plan,
 )
 
 if TYPE_CHECKING:
@@ -34,6 +35,7 @@ class SharedGDNTreeMetadata:
     # the full ``slots`` capacity (shared by every gear graph), while a gear
     # graph narrower than ``slots`` only visits its first ``width`` cells.
     query_width: int | None = None
+    query_widths: tuple[int, ...] | None = None
     page_batch: "GDNTreePageBatch | None" = field(default=None, repr=False, compare=False)
     _written_graph_inputs: set[int] = field(default_factory=set, init=False, repr=False, compare=False)
 
@@ -52,6 +54,7 @@ class SharedGDNTreeMetadata:
         use_fused_topology: bool = False,
         page_batch: "GDNTreePageBatch | None" = None,
         query_width: int | None = None,
+        query_widths: tuple[int, ...] | None = None,
     ) -> "SharedGDNTreeMetadata":
         if parents.ndim != 2 or not parents.shape[0] or not parents.shape[1]:
             raise ValueError("Shared GDN tree metadata requires rootless parents [rows, budget].")
@@ -66,11 +69,18 @@ class SharedGDNTreeMetadata:
             raise ValueError("The GDN convolution width must be positive.")
 
         slots = parents.shape[1] + 1
+        if query_width is not None and query_widths is not None:
+            raise ValueError("Specify either query_width or query_widths, not both.")
         if query_width is not None and not 1 <= query_width <= slots:
             raise ValueError(f"The tree query width {query_width} must be within [1, {slots}].")
+        if query_widths is not None:
+            query_widths = tuple(int(width) for width in query_widths)
+            if len(query_widths) != rows or any(not 1 <= width <= slots for width in query_widths):
+                raise ValueError(f"Expected {rows} tree query widths within [1, {slots}], got {query_widths}.")
         device = parents.device
         if (
             use_fused_topology
+            and query_widths is None
             and device.type == "npu"
             # 65-slot trees (the 64-candidate budget) and 129-slot trees take the fused kernel too: the
             # parity suite covers 17/33/65/129 slots bitwise.
@@ -95,6 +105,7 @@ class SharedGDNTreeMetadata:
                 conv_prefix_source_rows,
                 request_id=request_id,
                 query_width=query_width,
+                query_widths=query_widths,
                 page_batch=page_batch,
             )
         chain_parents = torch.arange(slots - 1, device=device, dtype=torch.long)
@@ -107,6 +118,7 @@ class SharedGDNTreeMetadata:
             conv_width=conv_width,
             request_id=request_id,
             query_width=query_width,
+            query_widths=query_widths,
             init_state_columns=init_state_columns,
             conv_window_rows=compute_tree_conv_rows(
                 parents,
@@ -114,6 +126,7 @@ class SharedGDNTreeMetadata:
                 conv_width,
                 rows * (conv_width - 1),
                 tree_depths=depths,
+                row_widths=None if query_widths is None else torch.tensor(query_widths, dtype=torch.int32),
             ),
             conv_prefix_src=compute_tree_prefix_source(prev_path_node_ids, prev_num_sampled, conv_width),
         )
@@ -124,13 +137,18 @@ class SharedGDNTreeMetadata:
 
     @property
     def width(self) -> int:
-        """Token rows the graph reads; the full capacity unless a gear narrowed it."""
+        """Uniform token width; mixed-width steps must use ``query_widths``."""
+        if self.query_widths is not None:
+            if all(width == self.query_widths[0] for width in self.query_widths):
+                return self.query_widths[0]
+            raise ValueError("A ragged GDN tree has no single query width.")
         return self.slots if self.query_width is None else self.query_width
 
     def _check_state_table(self, state_indices: torch.Tensor) -> None:
-        if state_indices.shape != (self.rows, self.slots):
+        rows = self.rows
+        if state_indices.shape != (rows, self.slots):
             raise ValueError(
-                f"Expected a complete state table [{self.rows}, {self.slots}], got {tuple(state_indices.shape)}."
+                f"Expected a complete state table [{rows}, {self.slots}], got {tuple(state_indices.shape)}."
             )
         if state_indices.device != self.init_state_columns.device:
             raise ValueError("Shared GDN topology and group state pages must be on the same device.")
@@ -166,6 +184,13 @@ class SharedGDNTreeMetadata:
         """
         self._check_state_table(state_indices)
         self._check_state_table(init_state_indices)
+        if self.query_widths is not None:
+            if row_width is not None:
+                raise ValueError("row_width cannot override an exact per-request width plan.")
+            widths = torch.tensor(self.query_widths, dtype=torch.int32, device=state_indices.device)
+            # Exact-ragged callers provide token-packed tables, matching the
+            # generic builder path and the conv cache_indices contract.
+            return compute_tree_verify_plan(widths, state_indices, init_state_indices, sum(self.query_widths))
         width = self.width if row_width is None else row_width
         if not 1 <= width <= self.slots:
             raise ValueError(f"The bound row width {width} must be within [1, {self.slots}].")

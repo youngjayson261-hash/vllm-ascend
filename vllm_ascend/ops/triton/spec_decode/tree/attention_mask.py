@@ -115,3 +115,119 @@ def fill_tree_attention_mask_triton(
         BLOCK_Q=BLOCK_Q,
         BLOCK_K=BLOCK_K,
     )
+
+
+@triton.jit(do_not_specialize=["num_tree_mask_reqs", "query_len", "kv_len", "max_nodes", "num_input_tokens"])
+def packed_tree_attention_mask_kernel(
+    mask_ptr,
+    visibility_ptr,
+    seq_lens_ptr,
+    query_start_loc_ptr,
+    num_tree_mask_reqs,
+    query_len,
+    kv_len,
+    max_nodes,
+    num_input_tokens,
+    stride_mask_s,
+    stride_mask_k,
+    stride_vis_r,
+    stride_vis_i,
+    BLOCK_Q: tl.constexpr,
+    BLOCK_K: tl.constexpr,
+):
+    req = tl.program_id(2)
+    if req >= num_tree_mask_reqs:
+        return
+    start = tl.load(query_start_loc_ptr + req)
+    end = tl.load(query_start_loc_ptr + req + 1)
+    width = end - start
+    prev = tl.load(seq_lens_ptr + req) - width
+    q_offs = tl.program_id(0) * BLOCK_Q + tl.arange(0, BLOCK_Q)
+    k_offs = tl.program_id(1) * BLOCK_K + tl.arange(0, BLOCK_K)
+    rows = start + q_offs
+    valid = (q_offs < query_len) & (q_offs < width) & (rows < num_input_tokens)
+
+    result = tl.full([BLOCK_Q, BLOCK_K], 1, tl.int8)
+    result = tl.where(k_offs[None, :] <= prev, 0, result)
+    draft_col = k_offs - prev - 1
+    col_in_range = (draft_col >= 0) & (draft_col < max_nodes)
+    draft_col_safe = tl.where(col_in_range, draft_col, 0)
+    vis_q = q_offs - 1
+    q_can_draft = (q_offs >= 1) & valid
+    vis_q_safe = tl.where(q_can_draft, vis_q, 0)
+    in_draft = q_can_draft[:, None] & col_in_range[None, :] & (k_offs[None, :] < kv_len)
+    vis = tl.load(
+        visibility_ptr + req * stride_vis_r + vis_q_safe[:, None] * stride_vis_i + draft_col_safe[None, :],
+        mask=in_draft,
+        other=0,
+    )
+    result = tl.where(in_draft & (vis != 0), 0, result)
+    result = tl.where(in_draft & (vis == 0), 1, result)
+    out_offs = rows[:, None] * stride_mask_s + k_offs[None, :] * stride_mask_k
+    tl.store(mask_ptr + out_offs, result, mask=valid[:, None] & (k_offs[None, :] < kv_len))
+
+
+@triton.jit(do_not_specialize=["num_tree_mask_reqs", "kv_len", "num_input_tokens"])
+def packed_tree_attention_mask_tail_kernel(
+    mask_ptr,
+    query_start_loc_ptr,
+    num_tree_mask_reqs,
+    kv_len,
+    num_input_tokens,
+    stride_mask_s,
+    stride_mask_k,
+    BLOCK_S: tl.constexpr,
+    BLOCK_K: tl.constexpr,
+):
+    actual_tokens = tl.load(query_start_loc_ptr + num_tree_mask_reqs)
+    rows = actual_tokens + tl.program_id(0) * BLOCK_S + tl.arange(0, BLOCK_S)
+    k_offs = tl.program_id(1) * BLOCK_K + tl.arange(0, BLOCK_K)
+    out_offs = rows[:, None] * stride_mask_s + k_offs[None, :] * stride_mask_k
+    valid = (rows < num_input_tokens)[:, None] & (k_offs < kv_len)[None, :]
+    tl.store(mask_ptr + out_offs, tl.full([BLOCK_S, BLOCK_K], 1, tl.int8), mask=valid)
+
+
+def fill_packed_tree_attention_mask_triton(attn_mask, tree_visibility, seq_lens, query_start_loc) -> None:
+    """Refresh a static [S, K] mask, including a blocked tail from T to S."""
+    import torch
+
+    num_tree_mask_reqs = tree_visibility.shape[0]
+    max_nodes = tree_visibility.shape[-1]
+    query_len = max_nodes + 1
+    num_input_tokens, kv_len = attn_mask.shape
+    mask_i8 = attn_mask.view(torch.int8)
+    vis_i8 = tree_visibility.to(torch.int8).contiguous()
+    seq_lens = seq_lens.to(torch.int32).contiguous()
+    query_start_loc = query_start_loc.to(torch.int32).contiguous()
+    BLOCK_Q = 64
+    BLOCK_K = 128
+    packed_tree_attention_mask_kernel[
+        (max(_cdiv(query_len, BLOCK_Q), 1), max(_cdiv(kv_len, BLOCK_K), 1), num_tree_mask_reqs)
+    ](
+        mask_i8,
+        vis_i8,
+        seq_lens,
+        query_start_loc,
+        num_tree_mask_reqs,
+        query_len,
+        kv_len,
+        max_nodes,
+        num_input_tokens,
+        mask_i8.stride(0),
+        mask_i8.stride(1),
+        vis_i8.stride(0),
+        vis_i8.stride(1),
+        BLOCK_Q=BLOCK_Q,
+        BLOCK_K=BLOCK_K,
+    )
+    packed_tree_attention_mask_tail_kernel[(max(_cdiv(num_input_tokens, BLOCK_Q), 1), max(_cdiv(kv_len, BLOCK_K), 1))](
+        mask_i8,
+        query_start_loc,
+        num_tree_mask_reqs,
+        kv_len,
+        num_input_tokens,
+        mask_i8.stride(0),
+        mask_i8.stride(1),
+        BLOCK_S=BLOCK_Q,
+        BLOCK_K=BLOCK_K,
+    )

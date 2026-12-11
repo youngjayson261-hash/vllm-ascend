@@ -7,6 +7,7 @@ import numpy as np
 import pytest
 import torch
 from vllm.config import CUDAGraphMode
+from vllm.v1.worker.gpu.cudagraph_utils import BatchExecutionDescriptor, ModelCudaGraphManager
 from vllm.v1.worker.gpu.dp_utils import dispatch_cg_and_sync_dp
 from vllm.v1.worker.gpu.input_batch import set_dummy_context
 from vllm.v1.worker.gpu.model_runner import GPUModelRunner
@@ -74,6 +75,127 @@ def _make_graph_manager(buffers, mode, uniform, capture_size):
     manager._graphs_captured = True
     manager._init_candidates()
     return manager
+
+
+@pytest.mark.parametrize("actual_reqs,expected_mode", [(3, CUDAGraphMode.FULL), (2, CUDAGraphMode.NONE)])
+def test_ragged_graph_dispatch_requires_exact_request_count(actual_reqs, expected_mode):
+    manager = ModelAclGraphManager.__new__(ModelAclGraphManager)
+    manager._exact_ragged_tree_graphs = True
+    captured = BatchExecutionDescriptor(
+        cg_mode=CUDAGraphMode.FULL,
+        num_tokens=84,
+        num_reqs=3,
+        uniform_token_count=None,
+        max_query_len=65,
+    )
+    with patch.object(ModelCudaGraphManager, "dispatch", return_value=captured):
+        selected = manager.dispatch(actual_reqs, 84, None, 0, max_query_len=65)
+    assert selected.cg_mode == expected_mode
+
+
+def _ragged_desc(num_tokens):
+    return BatchExecutionDescriptor(
+        cg_mode=CUDAGraphMode.FULL,
+        num_tokens=num_tokens,
+        num_reqs=3,
+        uniform_token_count=None,
+        max_query_len=65,
+    )
+
+
+def test_ragged_debug_replay_capacity_keeps_dual_capture_and_pins_replay(monkeypatch):
+    manager = ModelAclGraphManager.__new__(ModelAclGraphManager)
+    manager._exact_ragged_tree_graphs = True
+    monkeypatch.setenv("VLLM_ASCEND_TREE_DEBUG_REPLAY_CAPACITY", "64")
+    with patch.object(
+        ModelCudaGraphManager, "dispatch", side_effect=lambda _r, tokens, *_args: _ragged_desc(32 if tokens <= 32 else 64)
+    ) as parent_dispatch:
+        selected = manager.dispatch(3, 30, None, 0, max_query_len=65)
+    assert [call.args[1] for call in parent_dispatch.call_args_list] == [30, 64]
+    assert selected.num_tokens == 64
+
+
+def test_ragged_debug_capacity_allows_one_unpinned_step(monkeypatch):
+    manager = ModelAclGraphManager.__new__(ModelAclGraphManager)
+    manager._exact_ragged_tree_graphs = True
+    monkeypatch.setenv("VLLM_ASCEND_TREE_DEBUG_REPLAY_CAPACITY", "64")
+    monkeypatch.setenv("VLLM_ASCEND_TREE_DEBUG_UNPINNED_STEP", "1")
+    with patch.object(
+        ModelCudaGraphManager, "dispatch", side_effect=lambda _r, tokens, *_args: _ragged_desc(32 if tokens <= 32 else 64)
+    ) as parent_dispatch:
+        first = manager.dispatch(3, 30, None, 0, max_query_len=65)
+        second = manager.dispatch(3, 30, None, 0, max_query_len=65)
+    assert [call.args[1] for call in parent_dispatch.call_args_list] == [30, 64, 30]
+    assert first.num_tokens == 64
+    assert second.num_tokens == 32
+
+
+def test_ragged_debug_capacity_allows_an_unpinned_step_range(monkeypatch):
+    manager = ModelAclGraphManager.__new__(ModelAclGraphManager)
+    manager._exact_ragged_tree_graphs = True
+    monkeypatch.setenv("VLLM_ASCEND_TREE_DEBUG_REPLAY_CAPACITY", "64")
+    monkeypatch.setenv("VLLM_ASCEND_TREE_DEBUG_UNPINNED_MIN_STEP", "2")
+    monkeypatch.setenv("VLLM_ASCEND_TREE_DEBUG_UNPINNED_MAX_STEP", "3")
+    with patch.object(
+        ModelCudaGraphManager, "dispatch", side_effect=lambda _r, tokens, *_args: _ragged_desc(32 if tokens <= 32 else 64)
+    ) as parent_dispatch:
+        for _ in range(4):
+            manager.dispatch(3, 30, None, 0, max_query_len=65)
+    assert [call.args[1] for call in parent_dispatch.call_args_list] == [30, 64, 30, 64, 30, 30]
+
+
+@pytest.mark.parametrize("actual_reqs", [1, 3])
+def test_uniform_batch_never_dispatches_to_ragged_graph(actual_reqs):
+    manager = ModelAclGraphManager.__new__(ModelAclGraphManager)
+    manager._exact_ragged_tree_graphs = True
+    captured = BatchExecutionDescriptor(
+        cg_mode=CUDAGraphMode.FULL,
+        num_tokens=195,
+        num_reqs=3,
+        uniform_token_count=None,
+        max_query_len=65,
+    )
+    with patch.object(ModelCudaGraphManager, "dispatch", return_value=captured):
+        selected = manager.dispatch(
+            actual_reqs, 65 * actual_reqs, 65, 0, max_query_len=65
+        )
+    assert selected.cg_mode == CUDAGraphMode.NONE
+    assert selected.num_reqs == actual_reqs
+
+
+def test_uniform_fallback_dispatch_is_not_forced_to_exact_request_count():
+    manager = ModelAclGraphManager.__new__(ModelAclGraphManager)
+    manager._exact_ragged_tree_graphs = True
+    captured = BatchExecutionDescriptor(
+        cg_mode=CUDAGraphMode.FULL,
+        num_tokens=195,
+        num_reqs=3,
+        uniform_token_count=65,
+        max_query_len=65,
+    )
+    with patch.object(ModelCudaGraphManager, "dispatch", return_value=captured):
+        selected = manager.dispatch(2, 130, 65, 0, max_query_len=65)
+    assert selected is captured
+
+
+def test_ragged_full_qsl_keeps_exact_requests_and_real_token_endpoint(runner):
+    runner.decode_query_len = 65
+    runner.compilation_config.cudagraph_mode = CUDAGraphMode.FULL
+    qsl = np.full(runner.max_num_reqs + 2, 83, dtype=np.int32)
+    qsl[:4] = [0, 1, 18, 83]
+    actual, num_reqs = runner._pad_query_start_loc_for_fia(
+        128,
+        3,
+        3,
+        qsl,
+        CUDAGraphMode.FULL,
+        3,
+        uniform_query_len=None,
+        ragged_tree_graph=True,
+    )
+    assert num_reqs == 3
+    np.testing.assert_array_equal(actual[:4], [0, 1, 18, 83])
+    assert actual[3] == 83
 
 
 @pytest.mark.parametrize("num_reqs,valid_tokens,padded_tokens", [(1, 2, 16), (3, 6, 8), (3, 7, 16), (2, 4, 4)])
