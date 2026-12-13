@@ -1161,6 +1161,10 @@ class AscendAttentionBackendImpl(AttentionImpl):
 
     def _forward_tree_fa3(self, query, attn_metadata, output, num_tokens, width, row_widths=None):
         from flash_attn_npu_3 import flash_attn_with_kvcache
+        try:
+            from flash_attn_npu_3 import fa3_custom_mask
+        except ImportError:
+            fa3_custom_mask = None
         from vllm_ascend.attention.flash_attention_v3 import _get_window_size
 
         batch_size = attn_metadata.num_decodes
@@ -1179,9 +1183,7 @@ class AscendAttentionBackendImpl(AttentionImpl):
             self.num_heads, self.num_kv_heads, self.head_size, query.dtype,
             self.scale, self.logits_soft_cap, self.sliding_window,
         )
-        result = flash_attn_with_kvcache(
-            query[:num_tokens], k_cache, v_cache,
-            attn_mask=mask,
+        call_kwargs = dict(
             cache_seqlens=attn_metadata.seq_lens_gpu[:batch_size],
             page_table=attn_metadata.block_tables[:batch_size],
             cu_seqlens_q=attn_metadata.query_start_loc_gpu[:batch_size + 1],
@@ -1193,6 +1195,14 @@ class AscendAttentionBackendImpl(AttentionImpl):
             scheduler_metadata=attn_metadata.fa3_scheduler_metadata[spec],
             num_splits=0,
         )
+        if fa3_custom_mask is not None:
+            # PR5+: custom masks are passed through the fa3_custom_mask context.
+            with fa3_custom_mask(mask):
+                result = flash_attn_with_kvcache(
+                    query[:num_tokens], k_cache, v_cache, **call_kwargs)
+        else:
+            result = flash_attn_with_kvcache(
+                query[:num_tokens], k_cache, v_cache, attn_mask=mask, **call_kwargs)
         if output is not None:
             output[:num_tokens].copy_(result)
             return output[:num_tokens]

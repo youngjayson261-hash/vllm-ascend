@@ -7,10 +7,13 @@ from typing import TYPE_CHECKING
 import torch
 
 from vllm_ascend.worker.v2.spec_decode.tree.state_rollback import (
+    TreeVerifyGeometry,
     TreeVerifyPlan,
     compute_tree_conv_rows,
     compute_tree_prefix_source,
+    compute_tree_verify_geometry,
     compute_tree_verify_plan,
+    pack_tree_rows_to_tokens,
 )
 
 if TYPE_CHECKING:
@@ -37,6 +40,7 @@ class SharedGDNTreeMetadata:
     query_width: int | None = None
     query_widths: tuple[int, ...] | None = None
     page_batch: "GDNTreePageBatch | None" = field(default=None, repr=False, compare=False)
+    exact_ragged_geometry: TreeVerifyGeometry | None = field(default=None, repr=False, compare=False)
     _written_graph_inputs: set[int] = field(default_factory=set, init=False, repr=False, compare=False)
 
     @classmethod
@@ -112,6 +116,16 @@ class SharedGDNTreeMetadata:
         parent_columns = torch.where(num_nodes[:, None] > 0, parents.to(torch.long), chain_parents[None, :])
         root_column = (num_accepted_tokens.to(torch.long) - 1).clamp(min=0).unsqueeze(1)
         init_state_columns = torch.cat((root_column, parent_columns), dim=1)
+        row_widths = (
+            None
+            if query_widths is None
+            else torch.tensor(query_widths, dtype=torch.int32, device=device)
+        )
+        exact_ragged_geometry = (
+            None
+            if row_widths is None
+            else compute_tree_verify_geometry(row_widths, rows, slots, sum(query_widths))
+        )
         return cls(
             slots=slots,
             page_batch=page_batch,
@@ -126,9 +140,10 @@ class SharedGDNTreeMetadata:
                 conv_width,
                 rows * (conv_width - 1),
                 tree_depths=depths,
-                row_widths=None if query_widths is None else torch.tensor(query_widths, dtype=torch.int32),
+                row_widths=row_widths,
             ),
             conv_prefix_src=compute_tree_prefix_source(prev_path_node_ids, prev_num_sampled, conv_width),
+            exact_ragged_geometry=exact_ragged_geometry,
         )
 
     @property
@@ -171,6 +186,18 @@ class SharedGDNTreeMetadata:
         actual_seq_lengths[1:].fill_(width)
         return token_indices, actual_seq_lengths
 
+
+    def pack_rows_to_tokens(self, table: torch.Tensor) -> torch.Tensor:
+        """Pack one group's pages with this step's already-built ragged indices."""
+        if self.exact_ragged_geometry is None:
+            raise ValueError("shared row packing requires exact-ragged metadata.")
+        return pack_tree_rows_to_tokens(
+            table,
+            None,
+            self.slots,
+            geometry=self.exact_ragged_geometry,
+        )
+
     def bind_plan(
         self,
         state_indices: torch.Tensor,
@@ -187,10 +214,17 @@ class SharedGDNTreeMetadata:
         if self.query_widths is not None:
             if row_width is not None:
                 raise ValueError("row_width cannot override an exact per-request width plan.")
-            widths = torch.tensor(self.query_widths, dtype=torch.int32, device=state_indices.device)
-            # Exact-ragged callers provide token-packed tables, matching the
-            # generic builder path and the conv cache_indices contract.
-            return compute_tree_verify_plan(widths, state_indices, init_state_indices, sum(self.query_widths))
+            if self.exact_ragged_geometry is None:
+                raise RuntimeError("exact-ragged shared metadata is missing its per-step geometry.")
+            # Only group-owned state pages are rebound. Dynamic widths, qsl,
+            # cumsum/arange and packed-grid indices are shared for this step.
+            return compute_tree_verify_plan(
+                None,
+                state_indices,
+                init_state_indices,
+                sum(self.query_widths),
+                geometry=self.exact_ragged_geometry,
+            )
         width = self.width if row_width is None else row_width
         if not 1 <= width <= self.slots:
             raise ValueError(f"The bound row width {width} must be within [1, {self.slots}].")

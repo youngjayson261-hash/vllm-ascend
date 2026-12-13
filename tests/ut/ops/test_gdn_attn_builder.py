@@ -2405,3 +2405,30 @@ def test_full_graph_unpadded_spec_metadata_uses_stable_buffers():
     assert metadata.spec_state_indices_tensor.data_ptr() == builder.spec_state_indices_tensor.data_ptr()
     assert conv.query_start_loc.data_ptr() == builder.spec_query_start_loc.data_ptr()
     assert conv.num_accepted_tokens.data_ptr() == builder.num_accepted_tokens.data_ptr()
+
+def test_shared_gdn_tree_reuses_exact_ragged_geometry_across_groups():
+    from vllm_ascend.ops.gdn_attn_builder import _pack_tree_rows_to_tokens
+
+    widths = torch.tensor([5, 9, 17], dtype=torch.int32)
+    tree = _make_shared_tree(None, rows=3, query_widths=(5, 9, 17))
+    state = torch.arange(3 * _GEAR_SLOTS, dtype=torch.int32).view(3, _GEAR_SLOTS)
+    init = state + 1000
+    packed_state = _pack_tree_rows_to_tokens(state, widths, _GEAR_SLOTS)
+    packed_init = _pack_tree_rows_to_tokens(init, widths, _GEAR_SLOTS)
+    geometry = tree.exact_ragged_geometry
+    assert geometry.query_start_loc.tolist() == [0, 5, 14, 31]
+
+    with patch("torch.cumsum", wraps=torch.cumsum) as cumsum, patch("torch.arange", wraps=torch.arange) as arange:
+        actual_packed_state = tree.pack_rows_to_tokens(state)
+        actual_packed_init = tree.pack_rows_to_tokens(init)
+        first = tree.bind_plan(actual_packed_state, actual_packed_init)
+        second = tree.bind_plan(actual_packed_state, actual_packed_init)
+    assert cumsum.call_count == 0
+    assert arange.call_count == 0
+    assert torch.equal(actual_packed_state, packed_state)
+    assert torch.equal(actual_packed_init, packed_init)
+    assert first.token_indices is second.token_indices
+    assert first.out_indices is second.out_indices
+    assert first.actual_seq_lengths is second.actual_seq_lengths
+    assert torch.equal(first.state_indices, second.state_indices)
+    assert torch.equal(first.init_state_indices, second.init_state_indices)

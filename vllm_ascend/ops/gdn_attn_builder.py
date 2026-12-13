@@ -1475,15 +1475,11 @@ class AscendGDNAttentionMetadataBuilder(GDNAttentionMetadataBuilder):
                         # Exact ragged uses the same packed state tables for
                         # convolution and indexed verification. Pack exactly
                         # once, here at the common metadata boundary.
-                        spec_state_indices_tensor = _pack_tree_rows_to_tokens(
-                            spec_state_indices_tensor,
-                            spec_row_widths,
-                            spec_state_indices_tensor.shape[1],
+                        spec_state_indices_tensor = shared_gdn_tree.pack_rows_to_tokens(
+                            spec_state_indices_tensor
                         )
-                        spec_init_state_indices = _pack_tree_rows_to_tokens(
-                            spec_init_state_indices,
-                            spec_row_widths,
-                            spec_init_state_indices.shape[1],
+                        spec_init_state_indices = shared_gdn_tree.pack_rows_to_tokens(
+                            spec_init_state_indices
                         )
                 else:
                     spec_init_state_indices = self._build_tree_init_state_indices(

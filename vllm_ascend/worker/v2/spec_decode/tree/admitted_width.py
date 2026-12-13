@@ -120,30 +120,40 @@ def gear_capture_descs(descs: Sequence[Any], sizes: Sequence[int], query_len: in
     return sorted(dict.fromkeys(out), key=lambda d: d.num_tokens, reverse=True)
 
 
-def ragged_capture_descs(descs: Sequence[Any], sizes: Sequence[int], query_len: int, max_num_reqs: int) -> list[Any]:
+def ragged_capture_descs(
+    descs: Sequence[Any],
+    sizes: Sequence[int],
+    query_len: int,
+    max_num_reqs: int,
+    request_sizes: Sequence[int] | None = None,
+) -> list[Any]:
     """Capture fixed-request, static-capacity graphs for exact ragged steps.
 
     Full-width uniform descriptors remain available as the conservative
-    fallback. Ragged descriptors target exactly ``max_num_reqs`` requests;
-    runtime dispatch rejects smaller request batches instead of padding them
-    into a different tree topology.
+    fallback. Ragged descriptors target the configured exact request buckets,
+    defaulting to ``max_num_reqs`` for backward compatibility. Runtime dispatch
+    still rejects a different request count instead of padding it into a
+    different tree topology.
     """
+    req_sizes = (max_num_reqs,) if request_sizes is None else tuple(sorted({int(r) for r in request_sizes}))
+    if not req_sizes or any(r < 1 or r > max_num_reqs for r in req_sizes):
+        raise ValueError(f"invalid exact ragged request buckets {req_sizes} for max_num_reqs={max_num_reqs}")
     out = [tree for _, tree in full_width_remap(descs, query_len, max_num_reqs) if tree.num_ubatches == 1]
     templates: dict[tuple[int, int | None], Any] = {}
     for desc in descs:
         if desc.num_ubatches == 1:
             templates.setdefault((desc.num_active_loras, desc.max_query_len), desc)
-    capacities = sorted({int(s) for s in sizes if max_num_reqs <= int(s) <= max_num_reqs * query_len})
     out.extend(
         replace(
             template,
             num_tokens=num_tokens,
-            num_reqs=max_num_reqs,
+            num_reqs=num_reqs,
             uniform_token_count=None,
             max_query_len=query_len,
         )
         for template in templates.values()
-        for num_tokens in capacities
+        for num_reqs in req_sizes
+        for num_tokens in sorted({int(s) for s in sizes if num_reqs <= int(s) <= num_reqs * query_len})
     )
     return sorted(dict.fromkeys(out), key=lambda d: d.num_tokens, reverse=True)
 

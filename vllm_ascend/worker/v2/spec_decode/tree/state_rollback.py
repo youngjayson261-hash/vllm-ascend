@@ -420,6 +420,58 @@ def compute_tree_prefix_source(
 
 
 @dataclass(frozen=True)
+class TreeVerifyGeometry:
+    """Per-step exact-ragged indices shared by all physical cache groups."""
+
+    rows: int
+    slots: int
+    query_start_loc: torch.Tensor
+    token_indices: torch.Tensor
+    active: torch.Tensor
+    out_indices: torch.Tensor
+    actual_seq_lengths: torch.Tensor
+    pack_indices: torch.Tensor
+    pack_padding: torch.Tensor
+
+
+def compute_tree_verify_geometry(
+    row_widths: torch.Tensor,
+    rows: int,
+    slots: int,
+    scratch_base: int,
+) -> TreeVerifyGeometry:
+    """Build dynamic ragged geometry once, before binding group-owned pages."""
+    device = row_widths.device
+    widths = row_widths.to(dtype=torch.long).reshape(-1)
+    if widths.numel() != rows:
+        raise ValueError(f"got {widths.numel()} row widths for {rows} state rows.")
+    query_start_loc = torch.cat((torch.zeros(1, dtype=torch.long, device=device), torch.cumsum(widths, dim=0)))
+    token_starts = query_start_loc[:-1]
+    columns = torch.arange(slots, device=device, dtype=torch.long)
+    active = (columns < widths[:, None]).reshape(-1)
+    packed_tokens = (token_starts[:, None] + columns).reshape(-1)
+    token_indices = torch.where(active, packed_tokens, 0)
+    positions = torch.arange(rows * slots, device=device, dtype=torch.long)
+    scratch_indices = positions + scratch_base
+    actual_seq_lengths = torch.cat((torch.zeros(1, dtype=torch.int32, device=device), widths.to(torch.int32)))
+
+    ends = query_start_loc[1:]
+    token_rows = (positions.unsqueeze(1) >= ends.unsqueeze(0)).sum(dim=1).clamp(max=rows - 1)
+    token_cols = (positions - token_starts[token_rows]).clamp(max=slots - 1)
+    return TreeVerifyGeometry(
+        rows=rows,
+        slots=slots,
+        query_start_loc=query_start_loc,
+        token_indices=token_indices,
+        active=active,
+        out_indices=torch.where(active, token_indices, scratch_indices),
+        actual_seq_lengths=actual_seq_lengths,
+        pack_indices=token_rows * slots + token_cols,
+        pack_padding=positions >= ends[-1],
+    )
+
+
+@dataclass(frozen=True)
 class TreeVerifyPlan:
     """One indexed recurrent verify of a fixed-width [rows, slots] token grid.
 
@@ -490,11 +542,21 @@ def allocate_tree_verify_plan_buffers(slots: int, rows: int, device: torch.devic
 
 def pack_tree_rows_to_tokens(
     table: torch.Tensor,
-    row_widths: torch.Tensor,
+    row_widths: torch.Tensor | None,
     slots: int,
+    *,
+    geometry: TreeVerifyGeometry | None = None,
 ) -> torch.Tensor:
     """Pack full [rows, slots] tree pages into request-major token order."""
     rows = table.shape[0]
+    if geometry is not None:
+        if (geometry.rows, geometry.slots) != (rows, slots):
+            raise ValueError("shared ragged geometry does not match the state table.")
+        packed = table.reshape(-1).index_select(0, geometry.pack_indices)
+        packed = packed.masked_fill(geometry.pack_padding, NULL_BLOCK_ID)
+        return packed.view(rows, slots)
+    if row_widths is None:
+        raise ValueError("row widths are required without shared ragged geometry.")
     widths = row_widths.to(device=table.device, dtype=torch.long).reshape(-1)
     if widths.numel() != rows:
         raise ValueError(f"got {widths.numel()} row widths for {rows} tree rows.")
@@ -507,19 +569,18 @@ def pack_tree_rows_to_tokens(
     packed = packed.masked_fill(positions >= ends[-1], NULL_BLOCK_ID)
     return packed.view(rows, slots)
 
-
 def compute_tree_verify_plan(
-    row_widths: torch.Tensor,
+    row_widths: torch.Tensor | None,
     state_indices: torch.Tensor,
     init_state_indices: torch.Tensor,
     scratch_base: int,
+    *,
+    geometry: TreeVerifyGeometry | None = None,
 ) -> TreeVerifyPlan:
     """Map a ragged packed batch onto the indexed kernel's fixed-width grid.
 
-    The builder validates each active row length on the host and supplies a
-    width of zero for graph padding. Both state tables are in packed token
-    order. The unused grid cells can point to token zero for input and unique
-    scratch indices for output because the kernel never visits them.
+    Exact-ragged shared metadata supplies ``geometry`` so only the group-owned
+    state pages are rebound. Other callers retain the original standalone path.
     """
     if state_indices.ndim != 2 or init_state_indices.shape != state_indices.shape:
         raise ValueError(
@@ -531,17 +592,27 @@ def compute_tree_verify_plan(
 
     rows, slots = state_indices.shape
     device = state_indices.device
-    widths = row_widths.to(device=device, dtype=torch.long).reshape(-1)
-    if widths.numel() != rows:
-        raise ValueError(f"got {widths.numel()} row widths for {rows} state rows.")
-
-    token_starts = torch.cumsum(widths, dim=0) - widths
-    columns = torch.arange(slots, device=device, dtype=torch.long)
-    active = (columns < widths[:, None]).reshape(-1)
-    packed_tokens = (token_starts[:, None] + columns).reshape(-1)
-    token_indices = torch.where(active, packed_tokens, 0)
-    scratch_indices = torch.arange(rows * slots, device=device, dtype=torch.long) + scratch_base
-    actual_seq_lengths = torch.cat((torch.zeros(1, dtype=torch.int32, device=device), widths.to(torch.int32)))
+    if geometry is not None:
+        if (geometry.rows, geometry.slots) != (rows, slots):
+            raise ValueError("shared ragged geometry does not match the state table.")
+        token_indices = geometry.token_indices
+        active = geometry.active
+        out_indices = geometry.out_indices
+        actual_seq_lengths = geometry.actual_seq_lengths
+    else:
+        if row_widths is None:
+            raise ValueError("row widths are required without shared ragged geometry.")
+        widths = row_widths.to(device=device, dtype=torch.long).reshape(-1)
+        if widths.numel() != rows:
+            raise ValueError(f"got {widths.numel()} row widths for {rows} state rows.")
+        token_starts = torch.cumsum(widths, dim=0) - widths
+        columns = torch.arange(slots, device=device, dtype=torch.long)
+        active = (columns < widths[:, None]).reshape(-1)
+        packed_tokens = (token_starts[:, None] + columns).reshape(-1)
+        token_indices = torch.where(active, packed_tokens, 0)
+        scratch_indices = torch.arange(rows * slots, device=device, dtype=torch.long) + scratch_base
+        actual_seq_lengths = torch.cat((torch.zeros(1, dtype=torch.int32, device=device), widths.to(torch.int32)))
+        out_indices = torch.where(active, token_indices, scratch_indices)
 
     return TreeVerifyPlan(
         rows=rows,
@@ -549,6 +620,6 @@ def compute_tree_verify_plan(
         token_indices=token_indices,
         state_indices=torch.where(active, state_indices.reshape(-1).index_select(0, token_indices), -1),
         init_state_indices=torch.where(active, init_state_indices.reshape(-1).index_select(0, token_indices), -1),
-        out_indices=torch.where(active, token_indices, scratch_indices),
+        out_indices=out_indices,
         actual_seq_lengths=actual_seq_lengths,
     )

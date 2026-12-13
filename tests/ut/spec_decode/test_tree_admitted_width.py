@@ -619,6 +619,16 @@ class TestRaggedCaptureDescs(unittest.TestCase):
             [(195, 3, 65), (195, 3, None), (84, 3, None), (3, 3, None)],
         )
 
+    def test_smaller_exact_request_bucket_covers_all_token_capacities(self):
+        full = _desc(260, 4, 65, max_query_len=65)
+        sizes = [30, 60, 65, 90, 120, 130, 150, 180, 195, 210, 240, 260]
+        descs = admitted.ragged_capture_descs([full], sizes, 65, 256, request_sizes=(4,))
+        ragged = [d for d in descs if d.uniform_token_count is None]
+        self.assertEqual(
+            [(d.num_tokens, d.num_reqs, d.max_query_len) for d in ragged],
+            [(size, 4, 65) for size in sorted(sizes, reverse=True)],
+        )
+
     def test_no_full_graph_template_yields_nothing(self):
         self.assertEqual(admitted.ragged_capture_descs([], [128, 256], 65, 24), [])
 

@@ -235,11 +235,19 @@ class ModelAclGraphManager(ModelCudaGraphManager):
             and tree_config.ragged_verify
             and tree_config.tau > 0
         ):
+            raw_request_sizes = os.environ.get("VLLM_ASCEND_TREE_RAGGED_CAPTURE_REQS", "").strip()
+            request_sizes = (
+                tuple(sorted({int(value.strip()) for value in raw_request_sizes.split(",") if value.strip()}))
+                if raw_request_sizes
+                else (self.max_num_reqs,)
+            )
+            logger.info("exact ragged FULL capture request buckets: %s", request_sizes)
             descs = ragged_capture_descs(
                 self._capture_descs.get(CUDAGraphMode.FULL, ()),
                 self.compilation_config.cudagraph_capture_sizes or (),
                 query_len,
                 self.max_num_reqs,
+                request_sizes=request_sizes,
             )
             self._capture_descs[CUDAGraphMode.FULL] = descs
             if (decode_descs := getattr(self, "_decode_descs", None)) is not None:
