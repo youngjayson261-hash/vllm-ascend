@@ -428,6 +428,9 @@ class TreeVerifyGeometry:
     query_start_loc: torch.Tensor
     token_indices: torch.Tensor
     active: torch.Tensor
+    # Shared invalid-cell mask for the fixed-width verification grid.  Each
+    # group applies it in place to its freshly gathered state/init pages.
+    plan_padding: torch.Tensor
     out_indices: torch.Tensor
     actual_seq_lengths: torch.Tensor
     pack_indices: torch.Tensor
@@ -464,6 +467,7 @@ def compute_tree_verify_geometry(
         query_start_loc=query_start_loc,
         token_indices=token_indices,
         active=active,
+        plan_padding=~active,
         out_indices=torch.where(active, token_indices, scratch_indices),
         actual_seq_lengths=actual_seq_lengths,
         pack_indices=token_rows * slots + token_cols,
@@ -553,7 +557,9 @@ def pack_tree_rows_to_tokens(
         if (geometry.rows, geometry.slots) != (rows, slots):
             raise ValueError("shared ragged geometry does not match the state table.")
         packed = table.reshape(-1).index_select(0, geometry.pack_indices)
-        packed = packed.masked_fill(geometry.pack_padding, NULL_BLOCK_ID)
+        # index_select already owns a fresh result: mask it in place instead of
+        # cloning and copying every ragged state/init table a second time.
+        packed.masked_fill_(geometry.pack_padding, NULL_BLOCK_ID)
         return packed.view(rows, slots)
     if row_widths is None:
         raise ValueError("row widths are required without shared ragged geometry.")
@@ -576,8 +582,13 @@ def compute_tree_verify_plan(
     scratch_base: int,
     *,
     geometry: TreeVerifyGeometry | None = None,
+    out: TreeVerifyPlan | None = None,
 ) -> TreeVerifyPlan:
     """Map a ragged packed batch onto the indexed kernel's fixed-width grid.
+
+    Exact-ragged FULL replay may pass its graph-owned ``out`` plan.  The two
+    group-owned gathers then write stable graph buffers directly instead of
+    allocating temporary grids and copying them immediately afterwards.
 
     Exact-ragged shared metadata supplies ``geometry`` so only the group-owned
     state pages are rebound. Other callers retain the original standalone path.
@@ -614,12 +625,38 @@ def compute_tree_verify_plan(
         actual_seq_lengths = torch.cat((torch.zeros(1, dtype=torch.int32, device=device), widths.to(torch.int32)))
         out_indices = torch.where(active, token_indices, scratch_indices)
 
+    if out is not None:
+        if geometry is None:
+            raise ValueError("direct verify-plan output requires shared exact-ragged geometry.")
+        if (out.rows, out.slots) != (rows, slots):
+            raise ValueError("direct verify-plan output has the wrong geometry.")
+        out.token_indices.copy_(token_indices)
+        out.out_indices.copy_(out_indices)
+        out.actual_seq_lengths.copy_(actual_seq_lengths)
+        torch.index_select(state_indices.reshape(-1), 0, token_indices, out=out.state_indices)
+        torch.index_select(init_state_indices.reshape(-1), 0, token_indices, out=out.init_state_indices)
+        out.state_indices.masked_fill_(geometry.plan_padding, -1)
+        out.init_state_indices.masked_fill_(geometry.plan_padding, -1)
+        return out
+
+    state_pages = state_indices.reshape(-1).index_select(0, token_indices)
+    init_pages = init_state_indices.reshape(-1).index_select(0, token_indices)
+    if geometry is not None:
+        # index_select owns fresh results, just like token packing above.  Mask
+        # those results in place instead of materializing two more full grids
+        # with torch.where for every physical cache group.
+        state_pages.masked_fill_(geometry.plan_padding, -1)
+        init_pages.masked_fill_(geometry.plan_padding, -1)
+    else:
+        # Keep the standalone/uniform-compatible path unchanged.
+        state_pages = torch.where(active, state_pages, -1)
+        init_pages = torch.where(active, init_pages, -1)
     return TreeVerifyPlan(
         rows=rows,
         slots=slots,
         token_indices=token_indices,
-        state_indices=torch.where(active, state_indices.reshape(-1).index_select(0, token_indices), -1),
-        init_state_indices=torch.where(active, init_state_indices.reshape(-1).index_select(0, token_indices), -1),
+        state_indices=state_pages,
+        init_state_indices=init_pages,
         out_indices=out_indices,
         actual_seq_lengths=actual_seq_lengths,
     )

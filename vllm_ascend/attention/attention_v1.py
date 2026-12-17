@@ -553,7 +553,20 @@ class AscendAttentionMetadataBuilder(AttentionMetadataBuilder[AscendMetadata]):
         if width is None:
             tree_config = get_tree_spec_config(self.vllm_config)
             if bool((decode_widths <= 0).any()):
-                raise ValueError("Tree decode FA3 metadata requires positive decode row widths")
+                from vllm_ascend.worker.v2.spec_decode.tree.admitted_width import ragged_slots_match
+
+                # The real mask is indexed only by live rows. The FA3 tiler
+                # receives the captured B with a repeated final query offset.
+                visibility = common.tree_visibility
+                real = 0 if visibility is None else visibility.shape[0]
+                if not (
+                    self.tree_ragged_verify and not metadata.num_prefills
+                    and metadata.attn_mask.ndim == 2 and 0 < real < batch_size
+                    and ragged_slots_match(real, batch_size)
+                    and bool((decode_widths[:real] > 0).all())
+                    and bool((decode_widths[real:] == 0).all())
+                ):
+                    raise ValueError("Tree decode FA3 metadata has invalid row widths")
             if tree_config is not None and tree_config.ragged_verify:
                 width = self.decode_threshold
             else:
@@ -568,6 +581,15 @@ class AscendAttentionMetadataBuilder(AttentionMetadataBuilder[AscendMetadata]):
         seq_lens = metadata.seq_lens_gpu[:batch_size]
         block_tables = metadata.block_tables[:batch_size]
         num_input_tokens = common.num_input_tokens or common.num_actual_tokens
+        # The synthetic FIA padding row uses a temporary allocation. FA3 must
+        # update the scheduler keyed by the real page table used at capture.
+        if (
+            num_tokens < num_input_tokens
+            and metadata.num_prefills == 0
+            and metadata.attn_mask.ndim == 2
+            and self.tree_ragged_verify
+        ):
+            block_tables = common.block_table_tensor[:batch_size]
         graph_capture_size = num_input_tokens in self.capture_sizes
         graph_key = (
             (qsl.data_ptr(), seq_lens.data_ptr(), block_tables.data_ptr()),
@@ -591,7 +613,11 @@ class AscendAttentionMetadataBuilder(AttentionMetadataBuilder[AscendMetadata]):
                 causal=False,
                 window_size=_get_window_size(sliding_window, False),
                 has_softcap=softcap != 0.0,
-                num_splits=0,
+                # Use the same split count for scheduler construction and replay.
+                num_splits=(
+                    1 if getattr(self, "tree_ragged_verify", False)
+                    and not metadata.num_prefills and metadata.attn_mask.ndim == 2 else 0
+                ),
             )
             if spec in scheduler:
                 buffer = scheduler[spec]
@@ -1193,7 +1219,10 @@ class AscendAttentionBackendImpl(AttentionImpl):
             window_size=_get_window_size(self.sliding_window, False),
             softcap=self.logits_soft_cap,
             scheduler_metadata=attn_metadata.fa3_scheduler_metadata[spec],
-            num_splits=0,
+            num_splits=(
+                1 if getattr(self, "tree_ragged_verify", False)
+                and not attn_metadata.num_prefills and attn_metadata.attn_mask.ndim == 2 else 0
+            ),
         )
         if fa3_custom_mask is not None:
             # PR5+: custom masks are passed through the fa3_custom_mask context.

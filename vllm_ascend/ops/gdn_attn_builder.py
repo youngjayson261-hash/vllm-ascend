@@ -672,6 +672,42 @@ class AscendGDNAttentionMetadataBuilder(GDNAttentionMetadataBuilder):
 
         if state_indices.shape[1] <= GDN_TREE_DIRECT_VERIFY_MAX_SLOTS:
             return None
+        fused = getattr(self, "_exact_ragged_fused_plan", None)
+        if (
+            fused is not None
+            and fused[0] is shared_gdn_tree
+            # The common metadata boundary takes fresh ``[:rows]`` views of
+            # both packed tables before asking for their verify plan.  Python
+            # object identity therefore misses even though the packed storage
+            # and the graph plan were produced together above.  Match the
+            # exact view contract by address, shape and stride instead.
+            and fused[1].shape == state_indices.shape
+            and fused[1].stride() == state_indices.stride()
+            and fused[1].data_ptr() == state_indices.data_ptr()
+            and fused[2].shape == init_state_indices.shape
+            and fused[2].stride() == init_state_indices.stride()
+            and fused[2].data_ptr() == init_state_indices.data_ptr()
+        ):
+            self._exact_ragged_fused_plan = None
+            return fused[3]
+        # Exact-ragged FULL replay can bind group-owned pages directly into
+        # the graph's stable plan.  This avoids two temporary grids and their
+        # immediate device copies per group; common geometry is still refreshed
+        # exactly as before.  Uniform and eager paths retain the original flow.
+        if (
+            self.use_full_cuda_graph
+            and shared_gdn_tree is not None
+            and shared_gdn_tree.query_widths is not None
+        ):
+            if self.spec_verify_plan_buffers is None:
+                raise RuntimeError("FULL graph replay requires stable buffers for indexed GDN Tree verification.")
+            graph_plan = self._spec_verify_plan_views
+            rows, slots = state_indices.shape
+            if graph_plan is None or (graph_plan.rows, graph_plan.slots) != (rows, slots):
+                graph_plan = self.spec_verify_plan_buffers.views(rows, slots)
+                self._spec_verify_plan_views = graph_plan
+            return shared_gdn_tree.bind_plan(state_indices, init_state_indices, out=graph_plan)
+
         plan = (
             shared_gdn_tree.bind_plan(state_indices, init_state_indices)
             if shared_gdn_tree is not None
@@ -688,6 +724,35 @@ class AscendGDNAttentionMetadataBuilder(GDNAttentionMetadataBuilder):
             self._spec_verify_plan_views = graph_plan
         plan.copy_into(graph_plan)
         return graph_plan
+
+    def _pack_exact_ragged_full_pages(self, shared_gdn_tree, state_indices, init_state_indices):
+        """Fuse packing and graph-plan binding for one exact-ragged GDN group."""
+        if (
+            not self.use_full_cuda_graph
+            or shared_gdn_tree.query_widths is None
+            or state_indices.shape[1] <= 16
+        ):
+            return None
+        if self.spec_verify_plan_buffers is None:
+            raise RuntimeError("FULL graph replay requires stable buffers for indexed GDN Tree verification.")
+        rows, slots = state_indices.shape
+        graph_plan = self._spec_verify_plan_views
+        if graph_plan is None or (graph_plan.rows, graph_plan.slots) != (rows, slots):
+            graph_plan = self.spec_verify_plan_buffers.views(rows, slots)
+            self._spec_verify_plan_views = graph_plan
+        from vllm_ascend.ops.triton.spec_decode.tree.gdn_tree_pack import pack_bind_gdn_tree_pages
+
+        packed = pack_bind_gdn_tree_pages(
+            state_indices,
+            init_state_indices,
+            shared_gdn_tree.exact_ragged_geometry,
+            graph_plan,
+            packed_state_out=self.spec_state_indices_tensor[:rows],
+            packed_init_out=self.spec_init_state_indices[:rows],
+        )
+        if packed is not None:
+            self._exact_ragged_fused_plan = (shared_gdn_tree, packed[0], packed[1], graph_plan)
+        return packed
 
     def _build_tree_init_state_indices(
         self,
@@ -1095,13 +1160,15 @@ class AscendGDNAttentionMetadataBuilder(GDNAttentionMetadataBuilder):
         if attn_metadata.non_spec_token_indx.numel() > self.non_spec_token_indx.numel():
             raise ValueError("Non-spec token indices exceed the graph token buffer capacity")
 
-        attn_metadata.spec_state_indices_tensor = _materialize_graph_request_tensor(
-            self.spec_state_indices_tensor,
-            spec_state_indices,
-            actual_request_count,
-            graph_request_count,
-            self._SPEC_GRAPH_PAD_SLOT_ID,
-        )
+        materialized_state = self.spec_state_indices_tensor[:graph_request_count]
+        # The exact-ragged pack may already own this stable graph buffer.
+        # Uniform/eager retain the original materialization path.
+        if spec_state_indices.data_ptr() != materialized_state.data_ptr():
+            materialized_state[:actual_request_count].copy_(
+                spec_state_indices[:actual_request_count], non_blocking=True
+            )
+        materialized_state[actual_request_count:].fill_(self._SPEC_GRAPH_PAD_SLOT_ID)
+        attn_metadata.spec_state_indices_tensor = materialized_state
         attn_metadata.spec_sequence_masks = _materialize_graph_request_tensor(
             self.spec_sequence_masks,
             spec_sequence_masks,
@@ -1475,12 +1542,18 @@ class AscendGDNAttentionMetadataBuilder(GDNAttentionMetadataBuilder):
                         # Exact ragged uses the same packed state tables for
                         # convolution and indexed verification. Pack exactly
                         # once, here at the common metadata boundary.
-                        spec_state_indices_tensor = shared_gdn_tree.pack_rows_to_tokens(
-                            spec_state_indices_tensor
+                        fused = self._pack_exact_ragged_full_pages(
+                            shared_gdn_tree, spec_state_indices_tensor, spec_init_state_indices
                         )
-                        spec_init_state_indices = shared_gdn_tree.pack_rows_to_tokens(
-                            spec_init_state_indices
-                        )
+                        if fused is not None:
+                            spec_state_indices_tensor, spec_init_state_indices = fused
+                        else:
+                            spec_state_indices_tensor = shared_gdn_tree.pack_rows_to_tokens(
+                                spec_state_indices_tensor
+                            )
+                            spec_init_state_indices = shared_gdn_tree.pack_rows_to_tokens(
+                                spec_init_state_indices
+                            )
                 else:
                     spec_init_state_indices = self._build_tree_init_state_indices(
                         spec_state_indices_tensor,
@@ -1621,7 +1694,9 @@ class AscendGDNAttentionMetadataBuilder(GDNAttentionMetadataBuilder):
             self._pad_spec_decode_metadata(attn_metadata, graph_request_count)
             if spec_init_state_indices is not None:
                 assert self.spec_init_state_indices is not None
-                self.spec_init_state_indices[:num_spec_decodes].copy_(spec_init_state_indices, non_blocking=True)
+                stable_init = self.spec_init_state_indices[:num_spec_decodes]
+                if stable_init.data_ptr() != spec_init_state_indices.data_ptr():
+                    stable_init.copy_(spec_init_state_indices, non_blocking=True)
                 spec_init_state_indices = self.spec_init_state_indices[:graph_request_count]
                 spec_init_state_indices[num_spec_decodes:].fill_(NULL_BLOCK_ID)
             if spec_conv_window_rows is not None:

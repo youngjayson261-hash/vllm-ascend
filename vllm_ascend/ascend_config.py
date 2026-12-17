@@ -527,6 +527,14 @@ class TreeSpecConfig:
     cumulative probability (the product of the draft probabilities along its
     path) is at least ``tau``, and the verifier only ever looks at the admitted
     nodes. ``0`` (default) keeps the upstream behavior unchanged.
+
+    The default ragged_graph_mode keeps exact request counts. The sparse
+    mode uses per-count token capacities for up to 16 requests. The cross_bs
+    mode captures power-of-two request slots for a maximum of 16 or 32
+    requests. Include every corresponding CROSS_BS token capacity in the
+    capture sizes. Extra request slots always have zero query length.
+    ragged_min_graph_tokens filters the target sizes only. A value of 0
+    leaves them intact, including an optional 16-token graph for one row.
     """
 
     budget: int = Field(ge=1, le=128, strict=True)
@@ -534,8 +542,14 @@ class TreeSpecConfig:
     tau: float = Field(default=0.0, ge=0.0, le=1.0)
     verify_attention_backend: Literal["fia", "fa3"] = "fia"
     ragged_verify: bool = False
+    ragged_graph_mode: Literal["exact", "sparse", "cross_bs"] = "exact"
+    ragged_min_graph_tokens: int = Field(default=0, ge=0)
 
     def validate_runtime(self, vllm_config: VllmConfig) -> None:
+        if self.ragged_graph_mode != "exact" and not (
+            self.ragged_verify and self.tau > 0 and self.budget == 64 and self.verify_attention_backend == "fa3"
+        ):
+            raise ValueError("Sparse tree graphs require Ragged FA3 with 64 draft slots and positive tau")
         spec = vllm_config.speculative_config
         draft = spec.draft_model_config if spec is not None else None
         if spec is None or not spec.use_dflash() or draft is None or "DFlash2DraftModel" not in draft.architectures:

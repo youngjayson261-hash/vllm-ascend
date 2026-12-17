@@ -2206,6 +2206,51 @@ def test_shared_gdn_tree_binds_exact_ragged_plan():
             _make_shared_tree(None, rows=3, query_widths=bad)
 
 
+def test_shared_gdn_tree_binds_exact_ragged_directly_into_graph_plan():
+    from vllm_ascend.worker.v2.spec_decode.tree.state_rollback import (
+        allocate_tree_verify_plan_buffers,
+        compute_tree_verify_plan,
+    )
+
+    widths = torch.tensor([5, 9, 17], dtype=torch.int32)
+    tree = _make_shared_tree(None, rows=3, query_widths=(5, 9, 17))
+    state = torch.arange(3 * _GEAR_SLOTS, dtype=torch.int32).view(3, _GEAR_SLOTS)
+    init = state + 1000
+    packed_state = tree.pack_rows_to_tokens(state)
+    packed_init = tree.pack_rows_to_tokens(init)
+    expected = compute_tree_verify_plan(widths, packed_state, packed_init, scratch_base=31)
+    buffers = allocate_tree_verify_plan_buffers(_GEAR_SLOTS, 3, state.device)
+    graph_plan = buffers.views(3, _GEAR_SLOTS)
+
+    actual = tree.bind_plan(packed_state, packed_init, out=graph_plan)
+
+    assert actual is graph_plan
+    assert torch.equal(actual.token_indices, expected.token_indices)
+    assert torch.equal(actual.state_indices, expected.state_indices)
+    assert torch.equal(actual.init_state_indices, expected.init_state_indices)
+    assert torch.equal(actual.out_indices, expected.out_indices)
+    assert torch.equal(actual.actual_seq_lengths, expected.actual_seq_lengths)
+
+
+def test_exact_ragged_row_packing_masks_selected_rows_in_place(monkeypatch):
+    tree = _make_shared_tree(None, rows=3, query_widths=(5, 9, 17))
+    state = torch.arange(3 * _GEAR_SLOTS, dtype=torch.int32).view(3, _GEAR_SLOTS)
+    original = state.clone()
+    from vllm_ascend.ops.gdn_attn_builder import _pack_tree_rows_to_tokens
+
+    widths = torch.tensor([5, 9, 17], dtype=torch.int32)
+    expected = _pack_tree_rows_to_tokens(state, widths, _GEAR_SLOTS)
+
+    def forbidden_out_of_place_mask(*args, **kwargs):
+        raise AssertionError("exact-ragged packing must not clone its freshly gathered output")
+
+    monkeypatch.setattr(torch.Tensor, "masked_fill", forbidden_out_of_place_mask)
+    actual = tree.pack_rows_to_tokens(state)
+    assert torch.equal(actual, expected)
+    assert torch.equal(state, original)
+    assert actual.data_ptr() != state.data_ptr()
+
+
 def test_shared_gdn_tree_width_defaults_to_capacity_and_is_validated():
     full = _make_shared_tree(None)
     assert full.query_width is None

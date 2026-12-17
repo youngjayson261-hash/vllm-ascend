@@ -603,6 +603,44 @@ class TestGearCaptureDescs(unittest.TestCase):
 
 
 class TestRaggedCaptureDescs(unittest.TestCase):
+    def test_cross_bs_dispatch_all_widths_and_tail_batches(self):
+        sizes = sorted({16} | {s for band in admitted.CROSS_BS.values() for s in band})
+        for limit in (16, 32):
+            full = _desc(65 * limit, limit, 65, max_query_len=65)
+            descs = admitted.ragged_capture_descs(
+                [full], sizes, 65, limit, request_sizes=range(1, limit + 1), sparse=True, cross_bs=True
+            )
+            table = admitted.sparse_ragged_candidates(descs, [0])
+            for real in range(1, limit + 1):
+                slots = 1 << (real - 1).bit_length()
+                capacities = admitted.CROSS_BS[slots] if slots > 1 else (16, 50, 55, 65)
+                uniform = _dispatch(table, real, 65 * real, 65)
+                self.assertEqual((uniform.num_reqs, uniform.num_tokens), (real, 65 * real))
+                self.assertTrue(admitted.ragged_slots_match(real, slots))
+                for tokens in range(real, 65 * real + 1):
+                    desc = _dispatch(table, real, tokens, None)
+                    size = min(s for s in capacities if s >= tokens)
+                    self.assertEqual((desc.num_reqs, desc.num_tokens), (slots, size))
+
+    def test_cross_bs_must_cover_every_real_batch_and_size(self):
+        sizes = sorted({s for band in admitted.CROSS_BS.values() for s in band})
+        full = _desc(1040, 16, 65, max_query_len=65)
+        for requests, available in ((range(2, 17), sizes), (range(1, 17), [s for s in sizes if s != 55])):
+            with self.assertRaises(ValueError):
+                admitted.ragged_capture_descs(
+                    [full], available, 65, 16, request_sizes=requests, sparse=True, cross_bs=True
+                )
+
+    def test_cross_bs_dummy_requests_have_zero_query_length(self):
+        offsets = torch.tensor([0, 5, 12, 47, 52, 68, -1, -1, -1, -1])
+        result, slots = admitted.pad_ragged_offsets(offsets, 5, 8)
+        self.assertEqual(slots, 8)
+        self.assertIs(result, offsets)
+        self.assertEqual(result.tolist(), [0, 5, 12, 47, 52, 68, 68, 68, 68, -1])
+        for real, slots in ((0, 1), (5, 4), (3, 8), (5, 7), (9, 16)):
+            with self.assertRaises(ValueError):
+                admitted.pad_ragged_offsets(offsets, real, slots)
+
     def test_exact_request_count_and_static_token_capacities(self):
         full = _desc(1560, 24, 65, max_query_len=65)
         descs = admitted.ragged_capture_descs([full], [128, 256, 1560], 65, 24)

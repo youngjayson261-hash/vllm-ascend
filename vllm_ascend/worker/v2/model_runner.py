@@ -159,9 +159,10 @@ from vllm_ascend.worker.v2.spec_decode.tree.admitted_prerun import (
 from vllm_ascend.worker.v2.spec_decode.tree.admitted_width import (
     AdmittedWidthStats,
     narrow_scheduler_output,
-    narrow_scheduler_output_to_plan,
+    pad_ragged_offsets,
+    ragged_slots_match,
     resolve_narrowed_width,
-    resolve_width_plan,
+    take_ragged_step,
 )
 from vllm_ascend.worker.v2.spec_decode.tree.draft_tokens import TreeDraftTokensHandler
 from vllm_ascend.worker.v2.spec_decode.tree.shape import TreeShape
@@ -212,6 +213,9 @@ class NPUModelRunner(GPUModelRunner):
         self._prerun_step: PrerunStep | None = None
         # The width the last verification step ran at; predicts the next one.
         self._spec_prev_width: int | None = None
+        # Per-runner hints are advisory. Only the completed device counts choose the graph.
+        self._ragged_full_hint = False
+        self._ragged_early = False
         # #56492: inherited dummy runs inspect this even on non-VMM platforms.
         self.extensible_kv_cache = None
         # FusedMoE can be constructed by the parent initializer and reads this
@@ -920,6 +924,58 @@ class NPUModelRunner(GPUModelRunner):
         maybe_save_tree_layer_snapshot(self, scheduler_output, dummy_run, is_profile)
         return output
 
+    def _early_ragged_step(self, schedule, readback, budget):
+        """Prepare stable request bookkeeping while the device is still building the tree."""
+        tokens = schedule.num_scheduled_tokens
+        drafts = schedule.scheduled_spec_decode_tokens
+        if not (
+            readback.pending
+            and tokens
+            and drafts
+            and not schedule.scheduled_new_reqs
+            and not schedule.finished_req_ids
+            and not getattr(schedule, "preempted_req_ids", None)
+            and tokens.keys() == set(readback.req_ids)
+            and all(n == budget + 1 and len(drafts.get(k, ())) == budget for k, n in tokens.items())
+            and not has_kv_transfer_group()
+            and not getattr(schedule, "scheduled_encoder_inputs", None)
+            and not getattr(schedule, "encoder_input_updates", None)
+            and not getattr(schedule, "free_encoder_mm_hashes", None)
+            and self._prerun_supported(text_decode=True)
+        ):
+            return None
+        if not self._ragged_full_hint or not speculation_enabled():
+            # Bookkeeping consumes request IDs, blocks and counters, not per-request widths.
+            step = PrerunStep(scheduler_output=schedule)
+            self._prerun_step = step
+            self._run_request_prologue(schedule)
+            step.prologue_done = True
+            return None
+
+        self._ragged_early = True
+        try:
+            step = self._prerun_capacity(schedule)
+            if step.input_batch is None or step.desc.cg_mode != CUDAGraphMode.FULL:
+                step.clear_capacity_inputs()
+                return None
+            # The existing snapshot and use-once hooks check actual input identities.
+            self._spec_prev_width = None
+            return self._maybe_speculate(step)
+        finally:
+            self._ragged_early = False
+
+    def _finish_ragged_step(self, schedule, admitted, plan, budget):
+        step = self._prerun_step
+        tokens = schedule.num_scheduled_tokens
+        self._ragged_full_hint = bool(
+            admitted and plan is None and tokens and tokens.keys() == admitted.keys()
+            and all(n == budget + 1 and admitted[k] == budget for k, n in tokens.items())
+        )
+        if step is not None and step.input_batch is not None and not self._ragged_full_hint:
+            # Even one smaller row invalidates the full descriptor and all its bound views.
+            self._discard_speculative(step, restore_inputs=True)
+            step.clear_capacity_inputs()
+
     def _narrow_to_admitted_width(self, scheduler_output: SchedulerOutput) -> SchedulerOutput:
         """Verify the admitted tree of this batch instead of the full budget.
 
@@ -939,20 +995,29 @@ class NPUModelRunner(GPUModelRunner):
             return scheduler_output
         tree_config = get_tree_spec_config(self.vllm_config)
         if tree_config is not None and tree_config.ragged_verify:
-            admitted = readback.take()
+            budget = self.tree_shape.draft_node_budget
+            early = self._early_ragged_step(scheduler_output, readback, budget)
+            admitted, plan, narrowed = take_ragged_step(
+                readback, scheduler_output, budget=budget, pad_roots=True, resolved=early
+            )
+            self._finish_ragged_step(scheduler_output, admitted, plan, budget)
             if admitted is None:
                 return scheduler_output
-            budget = self.tree_shape.draft_node_budget
-            plan = resolve_width_plan(scheduler_output, admitted, budget=budget)
-            self._admitted_stats.record(admitted, plan.uniform_width if plan is not None else None)
+            uniform_width = plan.uniform_width if plan is not None else None
+            self._admitted_stats.record(admitted, uniform_width)
             if self._admitted_stats.steps % 50 == 0:
                 logger.info("tau admitted nodes (exact ragged): %s", self._admitted_stats.summary())
             self._spec_prev_width = None
             if plan is None:
                 return scheduler_output
-            if plan.is_ragged and os.environ.get("VLLM_ASCEND_TREE_RAGGED_TRACE") == "1":
+            narrowed._ascend_ragged_packed = True
+            # A private, narrowed tree schedule can be equal-width by chance
+            # (always for one request). It still uses the packed Ragged graph.
+            if uniform_width is not None and 1 < uniform_width <= self.tree_shape.draft_node_budget:
+                narrowed._ascend_ragged_width = uniform_width
+            if uniform_width is None and os.environ.get("VLLM_ASCEND_TREE_RAGGED_TRACE") == "1":
                 logger.info("ragged verify widths=%s qsl=%s", plan.widths, plan.query_start_loc)
-            return narrow_scheduler_output_to_plan(scheduler_output, plan, budget=budget)
+            return narrowed
         step = None
         if readback.pending and self._prerun_supported():
             step = self._prerun_capacity(scheduler_output)
@@ -1118,6 +1183,11 @@ class NPUModelRunner(GPUModelRunner):
             if admitted is None:
                 return
             spec.admitted = admitted
+            if self._ragged_early:
+                keys = step.scheduler_output.num_scheduled_tokens.keys()
+                if keys != admitted.keys() or any(count != budget for count in admitted.values()):
+                    raise SpeculationAborted(None, 0)
+                return
             width = resolve_narrowed_width(step.scheduler_output, admitted, budget=budget, gears=gears)
             if width != spec.hint:
                 raise SpeculationAborted(spec.hint, width)
@@ -1281,7 +1351,7 @@ class NPUModelRunner(GPUModelRunner):
 
         return hook
 
-    def _prerun_supported(self) -> bool:
+    def _prerun_supported(self, *, text_decode: bool = False) -> bool:
         """Configurations in which the pre-run mirrors the core step exactly.
 
         Every feature that adds work to the core prologue or changes the
@@ -1296,7 +1366,7 @@ class NPUModelRunner(GPUModelRunner):
             and getattr(self, "lora_config", None) is None
             and getattr(self, "adaptive_verification", None) is None
             and getattr(self, "ubatch_runner", None) is None
-            and getattr(self, "encoder_cache", None) is None
+            and (text_decode or getattr(self, "encoder_cache", None) is None)
             and getattr(self, "aux_output_connector", None) is None
             and getattr(self, "pp_handler", None) is None
             and getattr(self, "pooling_runner", None) is None
@@ -1313,7 +1383,7 @@ class NPUModelRunner(GPUModelRunner):
     def _run_request_prologue(self, scheduler_output: SchedulerOutput) -> None:
         """The request bookkeeping the core runner does at the top of ``execute_model``.
 
-        Only the parts every step runs: the encoder cache and the aux output
+        Only the parts every step runs: the active encoder inputs and the aux output
         connector are excluded by ``_prerun_supported``.
         """
         self.update_pp_decode_requests()
@@ -1687,6 +1757,16 @@ class NPUModelRunner(GPUModelRunner):
             if step.batch_req_state is not None and step.scheduler_output is scheduler_output:
                 return step.batch_req_state, step.uniform
         batch_state, uniform_token_count = super().gather_batch_req_state(scheduler_output, dummy_run)
+        if (
+            uniform_token_count is not None
+            and not dummy_run
+            and batch_state is not None
+            and not batch_state.has_prefill
+            and getattr(scheduler_output, "_ascend_ragged_width", None) == uniform_token_count
+        ):
+            # The generic classifier cannot distinguish this step from uniform
+            # decode. Leave regular uniform, prefill and full-budget runs alone.
+            uniform_token_count = None
         if self._target_uses_flashmla and batch_state is not None:
             # The backend order must precede derived inputs and graph dispatch.
             batch_state, uniform_token_count = prepare_flashmla_batch_req_state(batch_state, uniform_token_count)
@@ -1726,6 +1806,11 @@ class NPUModelRunner(GPUModelRunner):
         num_tokens_after_padding = max(num_tokens, batch_desc.num_tokens)
         graph_num_reqs = batch_desc.num_reqs
         ragged_tree_graph = self._is_ragged_tree_graph(batch_desc)
+        if getattr(scheduler_output, "_ascend_ragged_packed", False) and not batch_req_state.has_prefill:
+            if not ragged_tree_graph or not ragged_slots_match(
+                len(scheduler_output.num_scheduled_tokens), graph_num_reqs
+            ):
+                raise RuntimeError(f"Packed Ragged verification requires its matching FULL graph: {batch_desc}")
         global_graph_num_reqs = (
             self.pcp_manager.get_global_graph_num_reqs(batch_desc) if self.pcp_manager is not None else None
         )
@@ -1939,6 +2024,8 @@ class NPUModelRunner(GPUModelRunner):
                     self.input_buffers.seq_lens,
                 )
         seq_lens = self.input_buffers.seq_lens[:num_reqs_padded]
+        if ragged_tree_graph and num_reqs_padded > num_reqs:
+            seq_lens[num_reqs:].zero_()
         if adaptive_verification_active and self.use_fia:
             self.input_buffers.seq_lens_np[:num_reqs] = seq_lens[:num_reqs].cpu().numpy()
 
@@ -2513,8 +2600,6 @@ class NPUModelRunner(GPUModelRunner):
         # relax_for_mixed_batch_cudagraphs, num_reqs no longer equals the actual number of requests.
         descriptor_num_reqs = batch_desc_num_reqs if batch_desc_num_reqs is not None else num_reqs_padded
         if ragged_tree_graph:
-            if num_reqs != descriptor_num_reqs:
-                raise ValueError("Exact ragged FULL graphs require the captured request count")
             if num_tokens_padded < int(query_start_loc_np[num_reqs]):
                 raise ValueError("Ragged FULL graph token capacity is smaller than the packed queries")
             if os.environ.get("VLLM_ASCEND_TREE_RAGGED_TRACE") == "1":
@@ -2526,7 +2611,7 @@ class NPUModelRunner(GPUModelRunner):
                     num_tokens_padded,
                     query_start_loc_np[: num_reqs + 1].tolist(),
                 )
-            return query_start_loc_np, num_reqs
+            return pad_ragged_offsets(query_start_loc_np, num_reqs, descriptor_num_reqs)
         query_len = uniform_query_len or self.decode_query_len
         # This checks query lengths, not request phase: short prefills can also
         # match. Graph dispatch is responsible for excluding incompatible prefills.

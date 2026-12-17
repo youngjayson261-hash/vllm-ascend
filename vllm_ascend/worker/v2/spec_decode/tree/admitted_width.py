@@ -120,21 +120,78 @@ def gear_capture_descs(descs: Sequence[Any], sizes: Sequence[int], query_len: in
     return sorted(dict.fromkeys(out), key=lambda d: d.num_tokens, reverse=True)
 
 
+# One target graph per (slot capacity, token capacity). Preserve the
+# dedicated small-batch captures and the full-width headroom in each band.
+CROSS_BS = {
+    1: (50, 55, 65),  # 16 is added below if configured.
+    2: (50, 55, 65, 130),
+    4: (50, 55, 65, 75, 90, 120, 130, 150, 180, 195, 210, 240, 260),
+    8: (63, 75, 88, 100, 113, 130, 150, 158, 180, 210, 256, 320, 390, 455, 520),
+    16: (113, 125, 138, 150, 163, 175, 188, 200, 225, 256, 270, 300, 320, 360,
+         416, 455, 520, 650, 780, 910, 1040),
+    32: (200, 225, 240, 256, 270, 288, 300, 320, 336, 352, 368, 384, 400, 416, 432, 448, 464, 480, 496,
+         512, 544, 576, 608, 640, 688, 720, 768, 832, 896, 960, 1040, 1170, 1300, 1430, 1560, 1820,
+         2080),
+}
+MAX_RAGGED_ROWS = max(CROSS_BS)
+
+
+def ragged_slots_match(real: int, slots: int | None) -> bool:
+    if real <= 0:
+        return False
+    if real == slots:
+        return True
+    return (
+        slots in CROSS_BS
+        and slots // 2 < real < slots
+    )
+
+
+def pad_ragged_offsets(qsl, real: int, slots: int):
+    """Leave the real token range unchanged. Extra rows own no query or KV."""
+    if not ragged_slots_match(real, slots) or len(qsl) < slots + 1:
+        raise ValueError(f"Invalid Ragged FULL request counts: {real=}, {slots=}")
+    if slots > real:
+        qsl[real + 1 : slots + 1] = qsl[real]
+    return qsl, slots
+
+
+def sparse_ragged_capacities(num_reqs: int) -> tuple[int, ...]:
+    """Per-request-count capacities for the 64-node tree, including a full-size fallback."""
+    if not 1 <= num_reqs <= 16:
+        raise ValueError(f"sparse Ragged requires 1..16 requests, got {num_reqs}")
+    if num_reqs <= 3:
+        sizes = {50, 55, 65}
+    else:
+        # Round 12.5, 18.75 and 22.5 tokens/request upward only once per batch.
+        sizes = {(quarter_tokens * num_reqs + 3) // 4 for quarter_tokens in (50, 75, 90)}
+        if num_reqs == 4:
+            sizes.update((120, 130, 150, 180, 195, 210, 240))
+        else:
+            sizes.add(32 * num_reqs)
+    sizes.add(65 * num_reqs)
+    return tuple(sorted(sizes))
+
+
 def ragged_capture_descs(
     descs: Sequence[Any],
     sizes: Sequence[int],
     query_len: int,
     max_num_reqs: int,
     request_sizes: Sequence[int] | None = None,
+    *,
+    sparse: bool = False,
+    cross_bs: bool = False,
 ) -> list[Any]:
     """Capture fixed-request, static-capacity graphs for exact ragged steps.
 
     Full-width uniform descriptors remain available as the conservative
     fallback. Ragged descriptors target the configured exact request buckets,
-    defaulting to ``max_num_reqs`` for backward compatibility. Runtime dispatch
-    still rejects a different request count instead of padding it into a
-    different tree topology.
+    defaulting to ``max_num_reqs`` for backward compatibility. Cross-BS folds only the
+    ragged candidates into slot bands. Preserve all exact uniform shapes.
     """
+    if cross_bs and not sparse:
+        raise ValueError("Cross-BS requires sparse Ragged capture")
     req_sizes = (max_num_reqs,) if request_sizes is None else tuple(sorted({int(r) for r in request_sizes}))
     if not req_sizes or any(r < 1 or r > max_num_reqs for r in req_sizes):
         raise ValueError(f"invalid exact ragged request buckets {req_sizes} for max_num_reqs={max_num_reqs}")
@@ -143,6 +200,31 @@ def ragged_capture_descs(
     for desc in descs:
         if desc.num_ubatches == 1:
             templates.setdefault((desc.num_active_loras, desc.max_query_len), desc)
+    if sparse:
+        if query_len != 65 or max(sizes, default=0) < query_len * max(req_sizes):
+            raise ValueError("sparse Ragged needs width 65 and a full-capacity graph for the largest request bucket")
+        # The core may round or coalesce the raw capture sizes. Rebuild the
+        # exact layouts from the schedule, not the union with draft sizes.
+        if cross_bs:
+            if max_num_reqs not in (16, 32) or req_sizes != tuple(range(1, max_num_reqs + 1)):
+                raise ValueError("Cross-BS needs the full 1..16 or 1..32 range")
+            capacities = {b: band for b, band in CROSS_BS.items() if b <= max_num_reqs}
+            if any(s not in sizes for band in capacities.values() for s in band):
+                raise ValueError("Missing FA3 capture size for a cross-BS band")
+        else:
+            capacities = {r: sparse_ragged_capacities(r) for r in req_sizes}
+        if 1 in capacities:
+            bonus = tuple(t for t in (16,) if t in sizes)
+            capacities[1] = (*bonus, *capacities[1])
+        uniform = {(d.num_reqs, d.num_active_loras) for d in out}
+        for template in templates.values():
+            for r in req_sizes:
+                key = (r, template.num_active_loras)
+                if key not in uniform:
+                    out.append(replace(template, num_tokens=r * query_len, num_reqs=r, uniform_token_count=query_len))
+                    uniform.add(key)
+    else:
+        capacities = {r: sorted({int(s) for s in sizes if r <= int(s) <= r * query_len}) for r in req_sizes}
     out.extend(
         replace(
             template,
@@ -152,8 +234,8 @@ def ragged_capture_descs(
             max_query_len=query_len,
         )
         for template in templates.values()
-        for num_reqs in req_sizes
-        for num_tokens in sorted({int(s) for s in sizes if num_reqs <= int(s) <= num_reqs * query_len})
+        for num_reqs in capacities
+        for num_tokens in capacities[num_reqs]
     )
     return sorted(dict.fromkeys(out), key=lambda d: d.num_tokens, reverse=True)
 
@@ -202,6 +284,29 @@ def token_keyed_candidates(descs: Sequence[Any], lora_cases: Sequence[int]) -> d
             for i in range(start, num_tokens + 1):
                 table.setdefault((i, lora), []).extend(matching)
             start = num_tokens + 1
+    return table
+
+
+def sparse_ragged_candidates(descs: Sequence[Any], lora_cases: Sequence[int]) -> dict[tuple[int, int], list[Any]]:
+    """Index the smallest fitting captured capacity independently for each exact R.
+
+    The core tries candidates in order and accepts a graph with more requests
+    than the batch. Keep uniform graphs first, then increasing R, so the exact
+    or nearest enclosing slot band wins. The manager checks slot bounds
+    and the core still checks prefill eligibility.
+    """
+    uniform = [d for d in descs if d.uniform_token_count is not None]
+    table = token_keyed_candidates(uniform, lora_cases)
+    ragged = sorted(
+        (d for d in descs if d.uniform_token_count is None and d.num_active_loras in lora_cases),
+        key=lambda d: (d.num_reqs, d.num_active_loras, d.num_tokens),
+    )
+    for (_, lora), group in groupby(ragged, key=lambda d: (d.num_reqs, d.num_active_loras)):
+        start = 0
+        for desc in group:
+            for t in range(start, desc.num_tokens + 1):
+                table.setdefault((t, lora), []).append(desc)
+            start = desc.num_tokens + 1
     return table
 
 
@@ -320,7 +425,11 @@ def narrow_scheduler_output_to_plan(scheduler_output: Any, plan: VerifyWidthPlan
         raise ValueError("VerifyWidthPlan request order does not match the scheduler output")
     if len(plan.widths) != len(plan.req_ids) or any(not 1 <= width <= budget + 1 for width in plan.widths):
         raise ValueError("VerifyWidthPlan contains an invalid verification width")
-    narrowed = copy.copy(scheduler_output)
+    return _fill_width_schedule(copy.copy(scheduler_output), plan)
+
+
+def _fill_width_schedule(narrowed: Any, plan: VerifyWidthPlan) -> Any:
+    """Populate only private fields of a shallow copy after validating the widths."""
     narrowed.num_scheduled_tokens = dict(zip(plan.req_ids, plan.widths, strict=True))
     narrowed.total_num_scheduled_tokens = plan.total_tokens
     narrowed.scheduled_spec_decode_tokens = {
@@ -386,6 +495,65 @@ class AdmittedCountReadback:
         if not self.pending or not self.event.query():
             return None
         return self._collect()
+
+
+def _ragged_physical_plan(plan: VerifyWidthPlan) -> VerifyWidthPlan:
+    """Keep zero-draft roots on the tree graph without admitting a draft.
+
+    The extra physical slot is rejected by verifiable_draft_node_counts:
+    tree.num_nodes stays zero. A width-one row otherwise takes a non-tree
+    commit path even if the mixed GDN forward used its tree layout.
+    """
+    if 1 not in plan.widths:
+        return plan
+    widths = tuple(2 if w == 1 else w for w in plan.widths)
+    return VerifyWidthPlan(plan.req_ids, widths, sum(widths), max(widths))
+
+
+def take_ragged_step(
+    readback: AdmittedCountReadback, scheduler_output: Any, *, budget: int, pad_roots: bool = False,
+    resolved: dict[str, int] | None = None,
+) -> tuple[dict[str, int] | None, VerifyWidthPlan | None, Any]:
+    """Overlap scheduler-only checks and a private copy with the pending D2H.
+
+    The producer publishes req_ids on the host. Only take() may consume the
+    pinned counts. Neither the copy nor the request order survives this call.
+    """
+    if resolved is None and not readback.pending:
+        return None, None, scheduler_output
+
+    req_ids = tuple(scheduler_output.num_scheduled_tokens)
+    tokens = scheduler_output.num_scheduled_tokens
+    drafts = scheduler_output.scheduled_spec_decode_tokens
+    full = budget + 1
+    prepared = None
+    if req_ids and drafts and tokens.keys() == set(readback.req_ids):
+        for req_id, scheduled in tokens.items():
+            if scheduled != full or len(drafts.get(req_id, ())) != budget:
+                break
+        else:
+            prepared = copy.copy(scheduler_output)
+
+    admitted = resolved if resolved is not None else readback.take()
+    if admitted is None:
+        return None, None, scheduler_output
+    if prepared is not None and admitted.keys() == tokens.keys():
+        widths = tuple(admitted[key] + 1 for key in req_ids)
+        smallest, largest = min(widths), max(widths)
+        if smallest >= 1 and largest <= full:
+            if smallest == full:
+                return admitted, None, scheduler_output
+            plan = VerifyWidthPlan(req_ids, widths, sum(widths), largest)
+            plan = _ragged_physical_plan(plan) if pad_roots else plan
+            return admitted, plan, _fill_width_schedule(prepared, plan)
+
+    # Partial and malformed batches use the original ID-based
+    # resolver and its range checks, consuming the same completed readback.
+    plan = resolve_width_plan(scheduler_output, admitted, budget=budget)
+    if plan is None:
+        return admitted, None, scheduler_output
+    plan = _ragged_physical_plan(plan) if pad_roots else plan
+    return admitted, plan, narrow_scheduler_output_to_plan(scheduler_output, plan, budget=budget)
 
 
 def _width_key(item: tuple[int | None, int]) -> tuple[bool, int]:

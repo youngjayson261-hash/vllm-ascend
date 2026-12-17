@@ -96,6 +96,10 @@ class AscendDFlash2TreeSpeculator(AscendDFlashSpeculator):
         if self.tau > 0:
             # Written by the tree kernel, consumed by the pruning pass inside
             # the same ACLGraph. Both stay device-resident.
+            self._ragged_graph_rows = ()
+            if tree_cfg.ragged_verify and tree_cfg.ragged_graph_mode != "exact":
+                # Tree construction uses the real request count, including partially filled batches.
+                self._ragged_graph_rows = tuple(range(1, self.max_num_reqs + 1))
             self.tree_node_scores = torch.zeros(
                 (self.max_num_reqs, self.budget),
                 dtype=torch.float32,
@@ -286,6 +290,10 @@ class AscendDFlash2TreeSpeculator(AscendDFlashSpeculator):
                     n = desc.num_tokens // qlen
                 if n:
                     seen.add(int(n))
+        # Draft forward may pad to a larger FULL descriptor. Tree build and
+        # KV compaction replay against the actual request count, including tails.
+        if self.tau > 0 and self._ragged_graph_rows and seen:
+            seen.update(self._ragged_graph_rows)
         return sorted(seen)
 
     def _build_tree_from_draft_hidden_states(self, num_reqs: int) -> None:

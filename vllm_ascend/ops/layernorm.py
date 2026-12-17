@@ -21,6 +21,7 @@ from vllm.config import get_current_vllm_config
 from vllm.model_executor.layers.layernorm import GemmaRMSNorm, RMSNorm, RMSNormGated
 
 from vllm_ascend.device.device_op import DeviceOperator
+from vllm_ascend.ops import ragged_hidden_norm
 from vllm_ascend.ops.triton.layernorm_gated import layer_norm_fwd_npu
 from vllm_ascend.utils import enable_custom_op
 
@@ -106,12 +107,23 @@ class AscendRMSNorm(RMSNorm):
 
 
 class AscendGemmaRMSNorm(GemmaRMSNorm):
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        from vllm_ascend.ascend_config import get_tree_spec_config
+
+        self._ragged_norm = ragged_hidden_norm.enabled(get_tree_spec_config())
+
     def forward_oot(
         self,
         x: torch.Tensor,
         residual: torch.Tensor | None = None,
     ) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor]:
         import torch_npu
+
+        if self._ragged_norm and x.ndim == 2 and self.weight.shape == (5120,):
+            if residual is not None:
+                return torch.ops.ascend_ragged_norm.hidden_add(x, residual, 1.0 + self.weight, self.variance_epsilon)
+            return torch.ops.ascend_ragged_norm.hidden_plain(x, self.weight, self.variance_epsilon)
 
         if residual is not None:
             x, _, residual = torch_npu.npu_add_rms_norm(x, residual, 1.0 + self.weight, self.variance_epsilon)

@@ -33,6 +33,7 @@ from vllm_ascend.worker.v2.attn_utils import build_attn_metadata
 from vllm_ascend.worker.v2.input_batch import AscendInputBatch
 from vllm_ascend.worker.v2.model_states.mamba_hybrid import AscendMambaHybridModelState
 from vllm_ascend.worker.v2.spec_decode.tree.admitted_prerun import speculative_checkpoint
+from vllm_ascend.worker.v2.spec_decode.tree.admitted_width import MAX_RAGGED_ROWS
 
 if TYPE_CHECKING:
     from vllm_ascend.ops.gdn_attn_builder import AscendGDNHostMetadataBuilder
@@ -251,6 +252,15 @@ class AscendTreeMambaHybridModelState(AscendMambaHybridModelState):
                 and input_batch.num_tokens_after_padding == width
                 and (input_batch.num_reqs == 0 or (input_batch.num_reqs == 1 and input_batch.num_tokens == width))
             )
+            if full_row and tree_slots == 65:
+                # Capture can have a full dummy row even when the same graph
+                # will replay fewer tokens. Keep separate packed/plan pages
+                # for both calls. A real full row still uses query_width.
+                from vllm_ascend.ascend_config import get_tree_spec_config
+
+                tree_config = get_tree_spec_config(self.vllm_config)
+                if tree_config is not None and tree_config.ragged_verify:
+                    full_row = False
             refresh_builders = self._select_gdn_tree_graph_inputs(attn_groups, full_row, tree_slots)
         real_reqs = input_batch.num_reqs
         is_prefilling_np = input_batch.is_prefilling_np[:real_reqs]
@@ -260,14 +270,14 @@ class AscendTreeMambaHybridModelState(AscendMambaHybridModelState):
         is_prefilling[:real_reqs] = torch.from_numpy(is_prefilling_np)
         num_accepted_tokens = None
         num_decode_draft_tokens_cpu = None
+        root_only_tree = False
+        one_ragged = False
         if not for_capture:
-            num_accepted_tokens = self.num_accepted_tokens_gpu.new_ones(num_reqs)
-            num_accepted_tokens[:real_reqs] = self.num_accepted_tokens_gpu[input_batch.idx_mapping[:real_reqs]]
+
             draft_counts = np.full(num_reqs, -1, dtype=np.int32)
             if input_batch.num_draft_tokens_per_req is not None:
                 drafts = input_batch.num_draft_tokens_per_req[:real_reqs]
                 scheduled = input_batch.num_scheduled_tokens[:real_reqs]
-                root_only_tree = False
                 if input_batch.tree_parents is not None:
                     from vllm_ascend.ascend_config import get_tree_spec_config
 
@@ -281,13 +291,27 @@ class AscendTreeMambaHybridModelState(AscendMambaHybridModelState):
                     if np.all(padding_widths == width):
                         draft_counts[real_reqs:] = padding_widths - 1
             num_decode_draft_tokens_cpu = torch.from_numpy(draft_counts)
+            one_ragged = (
+                root_only_tree and real_reqs == input_batch.num_reqs == num_reqs == 1
+                and not input_batch.is_dummy and cudagraph_mode == CUDAGraphMode.FULL
+                and draft_counts[0] > 0 and not is_prefilling_np.any()
+            )
+            if one_ragged:
+                num_accepted_tokens = self.num_accepted_tokens_gpu[input_batch.idx_mapping[:real_reqs]]
+            else:
+                num_accepted_tokens = self.num_accepted_tokens_gpu.new_ones(num_reqs)
+                num_accepted_tokens[:real_reqs] = self.num_accepted_tokens_gpu[input_batch.idx_mapping[:real_reqs]]
 
         # A padded or path-less request keeps 0, which leaves committed conv history untouched.
         path_buffer, num_sampled_buffer = self._tree_buffers(self.num_accepted_tokens_gpu.device)
-        tree_prev_path = path_buffer.new_zeros((num_reqs, path_buffer.shape[1]))
-        tree_prev_path[: input_batch.num_reqs] = path_buffer[input_batch.idx_mapping]
-        tree_prev_num_sampled = num_sampled_buffer.new_zeros((num_reqs,))
-        tree_prev_num_sampled[: input_batch.num_reqs] = num_sampled_buffer[input_batch.idx_mapping]
+        if one_ragged:
+            tree_prev_path = path_buffer[input_batch.idx_mapping]
+            tree_prev_num_sampled = num_sampled_buffer[input_batch.idx_mapping]
+        else:
+            tree_prev_path = path_buffer.new_zeros((num_reqs, path_buffer.shape[1]))
+            tree_prev_path[: input_batch.num_reqs] = path_buffer[input_batch.idx_mapping]
+            tree_prev_num_sampled = num_sampled_buffer.new_zeros((num_reqs,))
+            tree_prev_num_sampled[: input_batch.num_reqs] = num_sampled_buffer[input_batch.idx_mapping]
 
         model_specific_metadata = AscendTreeMambaHybridAttnMetadata(
             is_prefilling=is_prefilling,
@@ -300,6 +324,36 @@ class AscendTreeMambaHybridModelState(AscendMambaHybridModelState):
             tree_prev_num_sampled=tree_prev_num_sampled,
             tree_depths=input_batch.tree_depths,
         )
+        if one_ragged:
+            model_specific_metadata._cache_single_geometry = True
+        build = build_attn_metadata
+        # A packed graph may fill its capacity with equal short rows. Its
+        # kernels still address rows at qsl[r], not at r * tree_slots.
+        desc = getattr(input_batch, "tree_target_graph_desc", None)
+        packed_short_rows = (
+            root_only_tree
+            and num_reqs > 1
+            and width < tree_slots
+            and desc is not None
+            and desc.uniform_token_count is None
+            and desc.max_query_len == tree_slots
+        )
+        # Only the host metadata builder sees physical padding. Request
+        # sampling, masks, and state commit still see the live R requests.
+        cross = (
+            root_only_tree and not for_capture and not input_batch.is_dummy
+            and cudagraph_mode == CUDAGraphMode.FULL and 0 < real_reqs < num_reqs <= MAX_RAGGED_ROWS
+            and not self.vllm_config.scheduler_config.async_scheduling
+            and desc is not None and desc.uniform_token_count is None
+            and desc.max_query_len == tree_slots == 65
+            and not is_prefilling_np.any() and input_batch.tree_num_nodes is not None
+            and input_batch.tree_depths is not None
+            and np.all(input_batch.query_start_loc_np[real_reqs:] == input_batch.num_tokens)
+        )
+        if cross:
+            from vllm_ascend.worker.v2.spec_decode.tree.admitted_width import ragged_slots_match
+
+            cross = ragged_slots_match(real_reqs, num_reqs)
         # Uniform real-only FULL batches already have token-major Tree rows.
         # Keep mixed, truncated and padded batches on the generic metadata path.
         if (
@@ -309,6 +363,7 @@ class AscendTreeMambaHybridModelState(AscendMambaHybridModelState):
             and input_batch.num_reqs == num_reqs > 0
             and 1 < width <= tree_slots
             and (num_reqs == 1 or not self.vllm_config.scheduler_config.async_scheduling)
+            and not packed_short_rows
             and input_batch.num_tokens == num_tokens == num_reqs * width
             and num_decode_draft_tokens_cpu is not None
             and (num_decode_draft_tokens_cpu.numpy() == width - 1).all()
@@ -329,7 +384,7 @@ class AscendTreeMambaHybridModelState(AscendMambaHybridModelState):
             not for_capture
             and not input_batch.is_dummy
             and cudagraph_mode in (CUDAGraphMode.NONE, CUDAGraphMode.FULL)
-            and input_batch.num_reqs == num_reqs > 0
+            and (input_batch.num_reqs == num_reqs > 0 or cross)
             and input_batch.tree_parents is not None
             and input_batch.num_draft_tokens_per_req is not None
             and input_batch.num_tokens <= num_tokens
@@ -342,8 +397,8 @@ class AscendTreeMambaHybridModelState(AscendMambaHybridModelState):
             and input_batch.query_start_loc_np.shape == (num_reqs + 1,)
             and input_batch.query_start_loc_np[0] == 0
         ):
-            exact_widths = np.diff(input_batch.query_start_loc_np)
-            exact_drafts = input_batch.num_draft_tokens_per_req[:num_reqs]
+            exact_widths = np.diff(input_batch.query_start_loc_np[:real_reqs + 1])
+            exact_drafts = input_batch.num_draft_tokens_per_req[:real_reqs]
             if (
                 np.all((1 <= exact_widths) & (exact_widths <= tree_slots))
                 and int(exact_widths.sum()) == input_batch.num_tokens
@@ -357,12 +412,23 @@ class AscendTreeMambaHybridModelState(AscendMambaHybridModelState):
                 req_ids = input_batch.req_ids
                 req_key = req_ids[0] if num_reqs == 1 else tuple(req_ids[:num_reqs])
                 if os.environ.get("VLLM_ASCEND_TREE_DISABLE_SHARED_GDN") != "1":
+                    if cross:
+                        # B rows give the convolution its captured history base.
+                        # Zero-length rows can never produce a state write.
+                        for name in ("tree_parents", "tree_num_nodes", "tree_depths"):
+                            value = getattr(model_specific_metadata, name)
+                            setattr(model_specific_metadata, name, _pad_batch_rows(value, num_reqs))
+                        exact_widths = np.diff(input_batch.query_start_loc_np)
                     self._prepare_shared_gdn_tree(
                         model_specific_metadata,
                         attn_groups,
                         req_key,
                         query_widths=tuple(int(width) for width in exact_widths),
                     )
+                    if root_only_tree and 1 <= num_reqs <= MAX_RAGGED_ROWS and cudagraph_mode == CUDAGraphMode.FULL:
+                        from vllm_ascend.worker.v2.spec_decode.tree.ragged_replay import build_ragged_metadata
+
+                        build = build_ragged_metadata
         # Varlen graphs capture evenly split dummy rows (possibly one token
         # each), but must allow the descriptor's full K+1 replay query bound.
         max_query_len = getattr(input_batch, "max_query_len", None)
@@ -394,7 +460,7 @@ class AscendTreeMambaHybridModelState(AscendMambaHybridModelState):
         # preparation that runs ahead of the admitted width stop early when
         # the width turned out differently (no-op otherwise).
         speculative_checkpoint()
-        metadata = build_attn_metadata(
+        metadata = build(
             refresh_tree_group=refresh_group,
             attn_groups=attn_groups,
             num_reqs=num_reqs,
@@ -602,6 +668,11 @@ class AscendTreeMambaHybridModelState(AscendMambaHybridModelState):
             if self._gdn_page_pointers is None:
                 self._gdn_page_pointers = GDNTreePagePointers()
             page_batch = GDNTreePageBatch(self._gdn_page_pointers)
+        geometry_cache = None
+        if query_widths is not None and getattr(metadata, "_cache_single_geometry", False):
+            if not hasattr(self, "_single_ragged_cache"):
+                self._single_ragged_cache = {}
+            geometry_cache = self._single_ragged_cache
         metadata.shared_gdn_tree = SharedGDNTreeMetadata.create(
             metadata.tree_parents,
             metadata.tree_num_nodes,
@@ -616,4 +687,5 @@ class AscendTreeMambaHybridModelState(AscendMambaHybridModelState):
             # The tables keep the full capacity; the gear graph reads ``query_width`` rows.
             query_width=query_width,
             query_widths=query_widths,
+            geometry_cache=geometry_cache,
         )

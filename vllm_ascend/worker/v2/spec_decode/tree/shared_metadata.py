@@ -59,6 +59,7 @@ class SharedGDNTreeMetadata:
         page_batch: "GDNTreePageBatch | None" = None,
         query_width: int | None = None,
         query_widths: tuple[int, ...] | None = None,
+        geometry_cache: dict | None = None,
     ) -> "SharedGDNTreeMetadata":
         if parents.ndim != 2 or not parents.shape[0] or not parents.shape[1]:
             raise ValueError("Shared GDN tree metadata requires rootless parents [rows, budget].")
@@ -79,12 +80,39 @@ class SharedGDNTreeMetadata:
             raise ValueError(f"The tree query width {query_width} must be within [1, {slots}].")
         if query_widths is not None:
             query_widths = tuple(int(width) for width in query_widths)
-            if len(query_widths) != rows or any(not 1 <= width <= slots for width in query_widths):
-                raise ValueError(f"Expected {rows} tree query widths within [1, {slots}], got {query_widths}.")
+            live = rows
+            if query_widths and query_widths[-1] == 0:
+                from vllm_ascend.worker.v2.spec_decode.tree.admitted_width import ragged_slots_match
+
+                live = query_widths.index(0)
+                if not (use_fused_topology and parents.device.type == "npu" and slots == 65
+                        and 0 < live < rows and ragged_slots_match(live, rows)
+                        and not any(query_widths[live:])):
+                    raise ValueError("Invalid inactive tree rows")
+            if len(query_widths) != rows or any(not 1 <= w <= slots for w in query_widths[:live]):
+                raise ValueError(f"Invalid widths for {rows} tree slots: {query_widths}.")
         device = parents.device
+        key = None
+        if geometry_cache is not None and rows == 1 and slots == 65 and query_widths is not None:
+            stream = torch.npu.current_stream(device).npu_stream if device.type == "npu" else 0
+            key = (device, stream, query_widths[0])
+        if key is not None and key in geometry_cache:
+            row_widths, exact_ragged_geometry = geometry_cache[key]
+        else:
+            row_widths = (
+                None
+                if query_widths is None
+                else torch.tensor(query_widths, dtype=torch.int32, device=device)
+            )
+            exact_ragged_geometry = (
+                None
+                if row_widths is None
+                else compute_tree_verify_geometry(row_widths, rows, slots, sum(query_widths))
+            )
+            if key is not None:
+                geometry_cache[key] = (row_widths, exact_ragged_geometry)
         if (
             use_fused_topology
-            and query_widths is None
             and device.type == "npu"
             # 65-slot trees (the 64-candidate budget) and 129-slot trees take the fused kernel too: the
             # parity suite covers 17/33/65/129 slots bitwise.
@@ -99,7 +127,15 @@ class SharedGDNTreeMetadata:
             from vllm_ascend.ops.triton.spec_decode.tree.gdn_tree_topology import build_gdn_tree_state_and_conv_indices
 
             init_state_columns, conv_window_rows, conv_prefix_source_rows = build_gdn_tree_state_and_conv_indices(
-                parents, num_nodes, depths, num_accepted_tokens, prev_path_node_ids, prev_num_sampled, conv_width
+                parents,
+                num_nodes,
+                depths,
+                num_accepted_tokens,
+                prev_path_node_ids,
+                prev_num_sampled,
+                conv_width,
+                row_widths=row_widths,
+                query_start_loc=None if exact_ragged_geometry is None else exact_ragged_geometry.query_start_loc,
             )
             return cls(
                 slots,
@@ -111,21 +147,12 @@ class SharedGDNTreeMetadata:
                 query_width=query_width,
                 query_widths=query_widths,
                 page_batch=page_batch,
+                exact_ragged_geometry=exact_ragged_geometry,
             )
         chain_parents = torch.arange(slots - 1, device=device, dtype=torch.long)
         parent_columns = torch.where(num_nodes[:, None] > 0, parents.to(torch.long), chain_parents[None, :])
         root_column = (num_accepted_tokens.to(torch.long) - 1).clamp(min=0).unsqueeze(1)
         init_state_columns = torch.cat((root_column, parent_columns), dim=1)
-        row_widths = (
-            None
-            if query_widths is None
-            else torch.tensor(query_widths, dtype=torch.int32, device=device)
-        )
-        exact_ragged_geometry = (
-            None
-            if row_widths is None
-            else compute_tree_verify_geometry(row_widths, rows, slots, sum(query_widths))
-        )
         return cls(
             slots=slots,
             page_batch=page_batch,
@@ -203,6 +230,8 @@ class SharedGDNTreeMetadata:
         state_indices: torch.Tensor,
         init_state_indices: torch.Tensor,
         row_width: int | None = None,
+        *,
+        out: TreeVerifyPlan | None = None,
     ) -> TreeVerifyPlan:
         """Bind complete rows in token order to this group's physical pages.
 
@@ -224,7 +253,10 @@ class SharedGDNTreeMetadata:
                 init_state_indices,
                 sum(self.query_widths),
                 geometry=self.exact_ragged_geometry,
+                out=out,
             )
+        if out is not None:
+            raise ValueError("direct verify-plan output is only supported for exact-ragged metadata.")
         width = self.width if row_width is None else row_width
         if not 1 <= width <= self.slots:
             raise ValueError(f"The bound row width {width} must be within [1, {self.slots}].")

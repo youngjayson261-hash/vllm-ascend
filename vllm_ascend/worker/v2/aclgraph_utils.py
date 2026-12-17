@@ -56,7 +56,9 @@ from vllm_ascend.worker.v2.spec_decode.tree.admitted_width import (
     full_width_remap,
     gear_capture_descs,
     ragged_capture_descs,
+    ragged_slots_match,
     served_gears,
+    sparse_ragged_candidates,
     token_keyed_candidates,
 )
 from vllm_ascend.worker.v2.utils import communicator_switch
@@ -207,7 +209,11 @@ class ModelAclGraphManager(ModelCudaGraphManager):
             getattr(self, "_exact_ragged_tree_graphs", False)
             and desc.cg_mode == CUDAGraphMode.FULL
             and desc.uniform_token_count is None
-            and (uniform_token_count is not None or desc.num_reqs != num_reqs)
+            and (
+                uniform_token_count is not None
+                or (desc.num_reqs != num_reqs and not getattr(self, "_ragged_cross_bs", False))
+                or not ragged_slots_match(num_reqs, desc.num_reqs)
+            )
         ):
             return BatchExecutionDescriptor(
                 cg_mode=CUDAGraphMode.NONE,
@@ -235,24 +241,48 @@ class ModelAclGraphManager(ModelCudaGraphManager):
             and tree_config.ragged_verify
             and tree_config.tau > 0
         ):
+            sparse = tree_config.ragged_graph_mode != "exact"
+            self._ragged_cross_bs = tree_config.ragged_graph_mode == "cross_bs"
             raw_request_sizes = os.environ.get("VLLM_ASCEND_TREE_RAGGED_CAPTURE_REQS", "").strip()
+            default_sizes = tuple(range(1, self.max_num_reqs + 1)) if sparse else (self.max_num_reqs,)
             request_sizes = (
                 tuple(sorted({int(value.strip()) for value in raw_request_sizes.split(",") if value.strip()}))
                 if raw_request_sizes
-                else (self.max_num_reqs,)
+                else default_sizes
             )
             logger.info("exact ragged FULL capture request buckets: %s", request_sizes)
+            # Ragged only. AddRmsNorm changed rounding at M=49 on 103.
+            # Keep the configured capture sizes intact for the draft budget.
+            minimum = tree_config.ragged_min_graph_tokens
+            sizes = self.compilation_config.cudagraph_capture_sizes or ()
+            if sparse and minimum > 50:
+                raise ValueError("sparse Ragged uses a minimum capacity of 50")
+            if minimum:
+                sizes = tuple(s for s in sizes if s >= minimum)
+                if minimum < 0 or any(not any(r <= s <= r * query_len for s in sizes) for r in request_sizes):
+                    raise ValueError("Ragged minimum leaves a request bucket without a FULL graph")
+                logger.info("Ragged FULL minimum %d, capacities %s", minimum, sizes)
             descs = ragged_capture_descs(
                 self._capture_descs.get(CUDAGraphMode.FULL, ()),
-                self.compilation_config.cudagraph_capture_sizes or (),
+                sizes,
                 query_len,
                 self.max_num_reqs,
                 request_sizes=request_sizes,
+                sparse=sparse,
+                cross_bs=self._ragged_cross_bs,
             )
             self._capture_descs[CUDAGraphMode.FULL] = descs
             if (decode_descs := getattr(self, "_decode_descs", None)) is not None:
                 decode_descs.clear()
-            self._candidates = token_keyed_candidates(descs, self.lora_capture_cases)
+            if sparse:
+                self._candidates = sparse_ragged_candidates(descs, self.lora_capture_cases)
+                logger.info(
+                    "Sparse Ragged FULL capture: %d exact graphs, %d uniform graphs",
+                    sum(d.uniform_token_count is None for d in descs),
+                    sum(d.uniform_token_count is not None for d in descs),
+                )
+            else:
+                self._candidates = token_keyed_candidates(descs, self.lora_capture_cases)
             register_tree_query_widths([query_len, *(d.uniform_token_count for d in descs if d.uniform_token_count)])
             return
         if tree_config is not None and tree_config.tau > 0:
@@ -389,8 +419,14 @@ class ModelAclGraphManager(ModelCudaGraphManager):
         metadata = getattr(model_state, "device_metadata", None)
         model = ModelWithContext(model, device_metadata=metadata)
         legacy_kwargs = {"has_lora": has_lora} if vllm_version_is("0.33.0") else {}
+        from vllm_ascend.ops.ragged_hidden_norm import target_norms
+
+        norm_capture = target_norms(
+            self, get_tree_spec_config(self.vllm_config), self._capture_descs.get(CUDAGraphMode.FULL, ()),
+            plain=True,
+        )
         try:
-            with communicator_switch():
+            with communicator_switch(), norm_capture:
                 return super().capture(
                     model,
                     model_state,
