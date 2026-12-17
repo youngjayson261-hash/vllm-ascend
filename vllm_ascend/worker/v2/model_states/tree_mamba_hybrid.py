@@ -126,7 +126,7 @@ class AscendTreeMambaHybridModelState(AscendMambaHybridModelState):
         from vllm_ascend.ascend_config import get_tree_spec_config
 
         tree_config = get_tree_spec_config(self.vllm_config)
-        if tree_config is not None and tree_config.ragged_verify:
+        if tree_config is not None:
             # M-RoPE uses linear decode offsets. Keep each axis's original
             # offset and replace only the tree slot offset with node depth.
             # Prefill deltas are zero. Preserve graph storage and padded rows.

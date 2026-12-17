@@ -28,8 +28,7 @@ def test_tree_mrope_siblings_keep_distinct_kv_slots(ragged):
     positions = storage[:, :6]
     positions[:, :5] = slots[:5] + offsets
     expected = storage.clone()
-    if ragged:
-        expected[:, :5] = logical[:5] + offsets
+    expected[:, :5] = logical[:5] + offsets
 
     with patch.object(AscendMambaHybridModelState, "prepare_inputs", return_value={"positions": positions}):
         result = state.prepare_inputs(batch, None)
