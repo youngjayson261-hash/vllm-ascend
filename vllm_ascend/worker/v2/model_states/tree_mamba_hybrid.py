@@ -116,6 +116,24 @@ class AscendTreeMambaHybridAttnMetadata(MambaHybridAttnMetadata):
 class AscendTreeMambaHybridModelState(AscendMambaHybridModelState):
     """Tree-specific state snapshots; native chains keep upstream postprocessing."""
 
+    def prepare_inputs(self, input_batch: AscendInputBatch, req_states) -> dict[str, Any]:
+        model_inputs = super().prepare_inputs(input_batch, req_states)
+        positions = model_inputs.get("positions")
+        kv_positions = input_batch.kv_cache_positions
+        if positions is None or positions.ndim != 2 or kv_positions is None or not input_batch.num_draft_tokens:
+            return model_inputs
+
+        from vllm_ascend.ascend_config import get_tree_spec_config
+
+        tree_config = get_tree_spec_config(self.vllm_config)
+        if tree_config is not None and tree_config.ragged_verify:
+            # M-RoPE uses linear decode offsets. Keep each axis's original
+            # offset and replace only the tree slot offset with node depth.
+            # Prefill deltas are zero. Preserve graph storage and padded rows.
+            n = input_batch.num_tokens
+            positions[:, :n].add_((input_batch.positions[:n] - kv_positions[:n]).unsqueeze(0))
+        return model_inputs
+
     # GDN state slot the next step has to resume from, staged by the model
     # commit coordinator while verifying a draft tree (see ``tree.state_rollback``); ``None``
     # means the linear-chain convention (``num_sampled``) applies.
