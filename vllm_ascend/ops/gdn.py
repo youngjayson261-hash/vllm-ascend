@@ -620,6 +620,7 @@ class AscendGatedDeltaNetAttention(GatedDeltaNetAttention):
                     spec_meta.conv_prefix_src,
                     self.conv1d.bias,
                     self.activation,
+                    use_global_tree_conv=spec_meta.use_global_tree_conv,
                 )
             else:
                 output_spec = torch.empty_like(mixed_qkv_spec)

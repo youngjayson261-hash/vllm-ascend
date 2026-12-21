@@ -264,6 +264,7 @@ class GDNSpecDecodeMetadata:
     conv_prefix_src: torch.Tensor | None = None
     # Draft-tree only: indexed verification over fixed-width token rows.
     verify_plan: "TreeVerifyPlan | None" = None
+    use_global_tree_conv: bool = False
 
 
 def _tensor_fields(obj: object, prefix: str = "") -> dict[str, torch.Tensor]:
@@ -503,6 +504,7 @@ class AscendGDNAttentionMetadataBuilder(GDNAttentionMetadataBuilder):
         # Draft-tree state layout, filled in by _resize_spec_buffers_for_tree;
         # ``None`` means the linear MTP chain (default).
         self.spec_tree_slots: int | None = None
+        self._global_tree_conv = False
         self.spec_init_state_indices: torch.Tensor | None = None
         self.spec_conv_width: int | None = None
         self.spec_conv_window_rows: torch.Tensor | None = None
@@ -567,6 +569,7 @@ class AscendGDNAttentionMetadataBuilder(GDNAttentionMetadataBuilder):
         ``attn_utils.get_kv_cache_spec``. The tensors allocated below mirror the
         upstream constructor and have to stay in sync with it.
         """
+        from vllm_ascend.ascend_config import get_tree_spec_config
         from vllm_ascend.worker.v2.spec_decode.tree.state_rollback import (
             tree_state_slot_count,
             validate_tree_state_slots,
@@ -579,6 +582,9 @@ class AscendGDNAttentionMetadataBuilder(GDNAttentionMetadataBuilder):
         if mamba_type is not None:
             validate_tree_state_slots(slots, mamba_type)
         self.spec_tree_slots = slots
+        # Capture has no live tree metadata. Select the same kernel at capture and replay.
+        tree_config = get_tree_spec_config(self.vllm_config)
+        self._global_tree_conv = tree_config is not None and tree_config.ragged_graph_mode == "global"
         self.spec_init_state_indices = torch.empty(
             (self.decode_cudagraph_max_bs, slots), dtype=torch.int32, device=device
         )
@@ -1081,6 +1087,12 @@ class AscendGDNAttentionMetadataBuilder(GDNAttentionMetadataBuilder):
             conv_window_rows=conv_window_rows,
             conv_prefix_src=conv_prefix_src,
             verify_plan=verify_plan,
+            use_global_tree_conv=(
+                conv_window_rows is not None
+                and getattr(self, "_global_tree_conv", False)
+                and attn_metadata.num_prefills == 0
+                and attn_metadata.num_decodes == 0
+            ),
         )
         return attn_metadata
 

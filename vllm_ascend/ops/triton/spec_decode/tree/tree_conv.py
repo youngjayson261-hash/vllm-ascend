@@ -251,6 +251,165 @@ def _tree_conv_kernel(
         tl.store(base + (width - 1 + node) * stride_column, own, mask=node_live)
 
 
+@triton.jit
+def _tree_conv_kernel_live(
+    x_ptr,
+    out_ptr,
+    state_ptr,
+    cache_ptr,
+    query_start_loc_ptr,
+    window_ptr,
+    prefix_ptr,
+    weight_ptr,
+    bias_ptr,
+    stride_x_row: tl.int64,
+    stride_x_dim: tl.int64,
+    stride_out_row: tl.int64,
+    stride_out_dim: tl.int64,
+    stride_page: tl.int64,
+    stride_dim: tl.int64,
+    stride_column: tl.int64,
+    stride_weight_dim: tl.int64,
+    stride_weight_column: tl.int64,
+    history_rows,
+    cache_last,
+    token_last,
+    nodes,
+    conv_dim: tl.constexpr,
+    width: tl.constexpr,
+    has_bias: tl.constexpr,
+    with_activation: tl.constexpr,
+    BLOCK: tl.constexpr,
+):
+    """Anchor one request's history and emit every node's short-conv output.
+
+    ``prefix_ptr`` names, per request, the source column of each committed
+    column (oldest first): the activations ending at the node the sampler
+    accepted last step. ``window_ptr`` names ``width`` source rows per token;
+    rows below ``history_rows`` resolve to a committed column, the rest to this
+    step's activations. One program owns the request's page slice, so the anchor
+    reads every source before it stores and the node walk resolves its window
+    from those registers.
+    """
+    row = tl.program_id(0)
+    lane = tl.program_id(1) * BLOCK + tl.arange(0, BLOCK)
+    channel = lane < conv_dim
+    start = tl.load(query_start_loc_ptr + row).to(tl.int64)
+    end = tl.load(query_start_loc_ptr + row + 1).to(tl.int64)
+    # An empty row owns no page. The device reads offsets already
+    # present in the graph and the host never reads the dynamic trip count.
+    if end > start:
+        live = channel
+        page = tl.maximum(tl.load(cache_ptr + tl.minimum(start, cache_last)).to(tl.int64), 0)
+        base = state_ptr + page * stride_page + lane.to(tl.int64) * stride_dim
+
+        # Anchor: stage every committed column in registers, then store. Two columns
+        # may share a source, so no source may be overwritten before all are read.
+        prefix = prefix_ptr + row * (width - 1)
+        source_0 = tl.load(prefix).to(tl.int64)
+        anchor_0 = tl.load(base + source_0 * stride_column, mask=live, other=0.0)
+        if width > 2:
+            source_1 = tl.load(prefix + 1).to(tl.int64)
+            anchor_1 = tl.load(base + source_1 * stride_column, mask=live, other=0.0)
+        if width > 3:
+            source_2 = tl.load(prefix + 2).to(tl.int64)
+            anchor_2 = tl.load(base + source_2 * stride_column, mask=live, other=0.0)
+        if width > 4:
+            source_3 = tl.load(prefix + 3).to(tl.int64)
+            anchor_3 = tl.load(base + source_3 * stride_column, mask=live, other=0.0)
+        tl.store(base, anchor_0, mask=live)
+        if width > 2:
+            tl.store(base + stride_column, anchor_1, mask=live)
+        if width > 3:
+            tl.store(base + 2 * stride_column, anchor_2, mask=live)
+        if width > 4:
+            tl.store(base + 3 * stride_column, anchor_3, mask=live)
+
+        # One weight vector per tap, reused across the nodes of this request.
+        weight_0 = tl.load(weight_ptr + lane.to(tl.int64) * stride_weight_dim, mask=channel, other=0.0).to(tl.float32)
+        if width > 1:
+            weight_1 = tl.load(
+                weight_ptr + lane.to(tl.int64) * stride_weight_dim + stride_weight_column,
+                mask=channel,
+                other=0.0,
+            ).to(tl.float32)
+        if width > 2:
+            weight_2 = tl.load(
+                weight_ptr + lane.to(tl.int64) * stride_weight_dim + 2 * stride_weight_column,
+                mask=channel,
+                other=0.0,
+            ).to(tl.float32)
+        if width > 3:
+            weight_3 = tl.load(
+                weight_ptr + lane.to(tl.int64) * stride_weight_dim + 3 * stride_weight_column,
+                mask=channel,
+                other=0.0,
+            ).to(tl.float32)
+        if has_bias:
+            bias = tl.load(bias_ptr + lane, mask=channel, other=0.0).to(tl.float32)
+
+        history_base = row * (width - 1)
+        # Only valid tokens have a window and an output. Clamp to the native
+        # limit, preserving the original bound for every supported layout.
+        active_nodes = tl.minimum(nodes, (end - start).to(tl.int32))
+        for node in range(0, active_nodes):
+            node_live = channel
+            token = start + node
+            # Match the native kernel: FP32 products and accumulation in tap order.
+            acc = tl.zeros((BLOCK,), dtype=tl.float32)
+            for tap in tl.static_range(width):
+                source = tl.load(window_ptr + token * width + tap).to(tl.int64)
+                column = source - history_base
+                committed = source < history_rows
+                # A committed tap is one of the anchored columns, which are still in
+                # registers: select it instead of reading the page this program just
+                # stored to.
+                if width == 2:
+                    staged = anchor_0
+                elif width == 3:
+                    staged = tl.where(column == 0, anchor_0, anchor_1)
+                elif width == 4:
+                    staged = tl.where(column == 0, anchor_0, tl.where(column == 1, anchor_1, anchor_2))
+                else:
+                    staged = tl.where(
+                        column == 0,
+                        anchor_0,
+                        tl.where(column == 1, anchor_1, tl.where(column == 2, anchor_2, anchor_3)),
+                    )
+                activation = tl.load(
+                    x_ptr + (source - history_rows) * stride_x_row + lane.to(tl.int64) * stride_x_dim,
+                    mask=node_live & (source >= history_rows),
+                    other=0.0,
+                )
+                if tap == 0:
+                    weight = weight_0
+                elif tap == 1:
+                    weight = weight_1
+                elif tap == 2:
+                    weight = weight_2
+                else:
+                    weight = weight_3
+                acc += tl.where(committed, staged, activation).to(tl.float32) * weight
+            if has_bias:
+                acc += bias
+            if with_activation:
+                acc = acc * tl.sigmoid(acc)
+            tl.store(
+                out_ptr + token * stride_out_row + lane.to(tl.int64) * stride_out_dim,
+                acc.to(out_ptr.dtype.element_ty),
+                mask=node_live,
+            )
+            # Keep this node's activation at column ``width - 1 + node``: the next
+            # step's anchor reads it as the accepted node's history. Columns past a
+            # row's nodes keep the previous step's values and are never read.
+            own = tl.load(
+                x_ptr + token * stride_x_row + lane.to(tl.int64) * stride_x_dim,
+                mask=node_live,
+                other=0.0,
+            )
+            tl.store(base + (width - 1 + node) * stride_column, own, mask=node_live)
+
+
 def tree_causal_conv1d_triton(
     x: torch.Tensor,
     weight: torch.Tensor,
@@ -261,6 +420,8 @@ def tree_causal_conv1d_triton(
     prefix_src: torch.Tensor,
     bias: torch.Tensor | None,
     activation: bool,
+    *,
+    use_global_tree_conv: bool = False,
 ) -> torch.Tensor:
     """Compute Tree convolution and update the request's running state in place."""
     if x.device.type != "npu" or not _supports_tensor_layout(
@@ -274,7 +435,11 @@ def tree_causal_conv1d_triton(
     channels = _channels_per_program(conv_dim)
     cache = cache_indices.reshape(-1)
     out = torch.empty((tokens, conv_dim), dtype=x.dtype, device=x.device)
-    _tree_conv_kernel[(rows, triton.cdiv(conv_dim, channels))](
+    # Keep the exact rectangular verification path on the original kernel.
+    capacity = columns - (width - 1)
+    use_live = use_global_tree_conv and width == 4 and tokens < rows * capacity
+    kernel = _tree_conv_kernel_live if use_live else _tree_conv_kernel
+    kernel[(rows, triton.cdiv(conv_dim, channels))](
         x,
         out,
         conv_state,
