@@ -26,7 +26,7 @@ from contextvars import ContextVar
 from statistics import NormalDist
 from typing import TYPE_CHECKING, Any, ClassVar, Literal
 
-from pydantic import ConfigDict, Field, TypeAdapter, field_validator, model_validator
+from pydantic import ConfigDict, Field, StrictInt, TypeAdapter, field_validator, model_validator
 from pydantic_core import ArgsKwargs
 from vllm.logger import logger
 from vllm.utils.math_utils import cdiv
@@ -532,7 +532,10 @@ class TreeSpecConfig:
     mode uses per-count token capacities for up to 16 requests. The cross_bs
     mode captures power-of-two request slots for a maximum of 16 or 32
     requests. Include every corresponding CROSS_BS token capacity in the
-    capture sizes. Extra request slots always have zero query length.
+    capture sizes. The global mode selects one common token capacity for
+    all batches of the same packed length. Its optional ragged_graph_sizes
+    selects a subset of the compilation sizes for target verification.
+    Extra request slots always have zero query length.
     ragged_min_graph_tokens filters the target sizes only. A value of 0
     leaves them intact, including an optional 16-token graph for one row.
     """
@@ -542,10 +545,19 @@ class TreeSpecConfig:
     tau: float = Field(default=0.0, ge=0.0, le=1.0)
     verify_attention_backend: Literal["fia", "fa3"] = "fia"
     ragged_verify: bool = False
-    ragged_graph_mode: Literal["exact", "sparse", "cross_bs"] = "exact"
+    ragged_graph_mode: Literal["exact", "sparse", "cross_bs", "global"] = "exact"
     ragged_min_graph_tokens: int = Field(default=0, ge=0)
+    ragged_graph_sizes: tuple[StrictInt, ...] | None = None
 
     def validate_runtime(self, vllm_config: VllmConfig) -> None:
+        if self.ragged_graph_sizes is not None and self.ragged_graph_mode != "global":
+            raise ValueError("ragged_graph_sizes applies only to global Ragged graphs")
+        if self.ragged_graph_mode == "global":
+            if vllm_config.scheduler_config.async_scheduling:
+                raise ValueError("Global Ragged graphs require synchronous tree metadata preparation")
+            mode = vllm_config.compilation_config.cudagraph_mode
+            if vllm_config.model_config.enforce_eager or getattr(mode, "name", mode) != "FULL":
+                raise ValueError("Global Ragged graphs require FULL capture and replay")
         if self.ragged_graph_mode != "exact" and not (
             self.ragged_verify and self.tau > 0 and self.budget == 64 and self.verify_attention_backend == "fa3"
         ):

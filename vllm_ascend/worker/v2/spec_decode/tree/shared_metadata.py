@@ -41,6 +41,7 @@ class SharedGDNTreeMetadata:
     query_widths: tuple[int, ...] | None = None
     page_batch: "GDNTreePageBatch | None" = field(default=None, repr=False, compare=False)
     exact_ragged_geometry: TreeVerifyGeometry | None = field(default=None, repr=False, compare=False)
+    global_limit: int | None = None
     _written_graph_inputs: set[int] = field(default_factory=set, init=False, repr=False, compare=False)
 
     @classmethod
@@ -60,6 +61,7 @@ class SharedGDNTreeMetadata:
         query_width: int | None = None,
         query_widths: tuple[int, ...] | None = None,
         geometry_cache: dict | None = None,
+        global_limit: int | None = None,
     ) -> "SharedGDNTreeMetadata":
         if parents.ndim != 2 or not parents.shape[0] or not parents.shape[1]:
             raise ValueError("Shared GDN tree metadata requires rootless parents [rows, budget].")
@@ -86,7 +88,7 @@ class SharedGDNTreeMetadata:
 
                 live = query_widths.index(0)
                 if not (use_fused_topology and parents.device.type == "npu" and slots == 65
-                        and 0 < live < rows and ragged_slots_match(live, rows)
+                        and 0 < live < rows and ragged_slots_match(live, rows, global_limit=global_limit)
                         and not any(query_widths[live:])):
                     raise ValueError("Invalid inactive tree rows")
             if len(query_widths) != rows or any(not 1 <= w <= slots for w in query_widths[:live]):
@@ -148,6 +150,7 @@ class SharedGDNTreeMetadata:
                 query_widths=query_widths,
                 page_batch=page_batch,
                 exact_ragged_geometry=exact_ragged_geometry,
+                global_limit=global_limit,
             )
         chain_parents = torch.arange(slots - 1, device=device, dtype=torch.long)
         parent_columns = torch.where(num_nodes[:, None] > 0, parents.to(torch.long), chain_parents[None, :])
@@ -161,6 +164,7 @@ class SharedGDNTreeMetadata:
             query_width=query_width,
             query_widths=query_widths,
             init_state_columns=init_state_columns,
+            global_limit=global_limit,
             conv_window_rows=compute_tree_conv_rows(
                 parents,
                 num_nodes,

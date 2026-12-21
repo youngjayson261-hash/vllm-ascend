@@ -24,7 +24,7 @@ def _eligible(k, tree, accepted, drafts):
     if not (
         k["full_graph_mode"]
         and not k["for_cudagraph_capture"]
-        and 1 <= rows <= MAX_RAGGED_ROWS
+        and 1 <= rows <= (getattr(tree, "global_limit", None) or MAX_RAGGED_ROWS)
         and k["num_reqs"] == len(widths) == rows
         and 0 < real <= rows
         and not any(widths[real:])

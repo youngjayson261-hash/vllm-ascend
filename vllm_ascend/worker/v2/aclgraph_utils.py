@@ -55,6 +55,8 @@ from vllm_ascend.utils import use_updatable_graph, vllm_version_is
 from vllm_ascend.worker.v2.spec_decode.tree.admitted_width import (
     full_width_remap,
     gear_capture_descs,
+    global_ragged_candidates,
+    global_ragged_slots,
     ragged_capture_descs,
     ragged_slots_match,
     served_gears,
@@ -172,7 +174,7 @@ class ModelAclGraphManager(ModelCudaGraphManager):
             and desc.num_reqs == num_reqs
         )
         replay_capacity = int(os.environ.get("VLLM_ASCEND_TREE_DEBUG_REPLAY_CAPACITY", "0"))
-        if replay_capacity > 0 and is_exact_ragged:
+        if replay_capacity > 0 and is_exact_ragged and getattr(self, "_ragged_global_limit", None) is None:
             dispatch_step = getattr(self, "_debug_ragged_dispatch_step", 0)
             self._debug_ragged_dispatch_step = dispatch_step + 1
             unpinned_step = int(os.environ.get("VLLM_ASCEND_TREE_DEBUG_UNPINNED_STEP", "-1"))
@@ -205,15 +207,19 @@ class ModelAclGraphManager(ModelCudaGraphManager):
                     actual_num_tokens,
                     replay_capacity,
                 )
-        if (
+        if not (
             getattr(self, "_exact_ragged_tree_graphs", False)
             and desc.cg_mode == CUDAGraphMode.FULL
             and desc.uniform_token_count is None
-            and (
-                uniform_token_count is not None
-                or (desc.num_reqs != num_reqs and not getattr(self, "_ragged_cross_bs", False))
-                or not ragged_slots_match(num_reqs, desc.num_reqs)
-            )
+        ):
+            return desc
+        limit = getattr(self, "_ragged_global_limit", None)
+        if limit is not None and desc.num_reqs != global_ragged_slots(desc.num_tokens, limit):
+            raise RuntimeError(f"Global Ragged FULL layout changed after capture: {desc}")
+        if (
+            uniform_token_count is not None
+            or (desc.num_reqs != num_reqs and not getattr(self, "_ragged_cross_bs", False))
+            or not ragged_slots_match(num_reqs, desc.num_reqs, global_limit=limit)
         ):
             return BatchExecutionDescriptor(
                 cg_mode=CUDAGraphMode.NONE,
@@ -242,7 +248,9 @@ class ModelAclGraphManager(ModelCudaGraphManager):
             and tree_config.tau > 0
         ):
             sparse = tree_config.ragged_graph_mode != "exact"
-            self._ragged_cross_bs = tree_config.ragged_graph_mode == "cross_bs"
+            global_mode = tree_config.ragged_graph_mode == "global"
+            self._ragged_global_limit = self.max_num_reqs if global_mode else None
+            self._ragged_cross_bs = global_mode or tree_config.ragged_graph_mode == "cross_bs"
             raw_request_sizes = os.environ.get("VLLM_ASCEND_TREE_RAGGED_CAPTURE_REQS", "").strip()
             default_sizes = tuple(range(1, self.max_num_reqs + 1)) if sparse else (self.max_num_reqs,)
             request_sizes = (
@@ -255,9 +263,22 @@ class ModelAclGraphManager(ModelCudaGraphManager):
             # Keep the configured capture sizes intact for the draft budget.
             minimum = tree_config.ragged_min_graph_tokens
             sizes = self.compilation_config.cudagraph_capture_sizes or ()
-            if sparse and minimum > 50:
+            global_sizes = None
+            if global_mode:
+                # Keep draft capture sizes independent of the packed target table.
+                requested = tree_config.ragged_graph_sizes
+                upper = self.max_num_reqs * query_len
+                if requested is None:
+                    requested = tuple(s for s in sizes if 2 <= s <= upper)
+                if any(s < 2 or s > upper for s in requested):
+                    raise ValueError(f"Global Ragged sizes must be between 2 and {upper}")
+                global_sizes = tuple(sorted({s for s in requested if s >= minimum}))
+                logger.info(
+                    "Global Ragged FULL target capacities S=%s, max requests=%d", global_sizes, self.max_num_reqs
+                )
+            elif sparse and minimum > 50:
                 raise ValueError("sparse Ragged uses a minimum capacity of 50")
-            if minimum:
+            if minimum and not global_mode:
                 sizes = tuple(s for s in sizes if s >= minimum)
                 if minimum < 0 or any(not any(r <= s <= r * query_len for s in sizes) for r in request_sizes):
                     raise ValueError("Ragged minimum leaves a request bucket without a FULL graph")
@@ -269,13 +290,19 @@ class ModelAclGraphManager(ModelCudaGraphManager):
                 self.max_num_reqs,
                 request_sizes=request_sizes,
                 sparse=sparse,
-                cross_bs=self._ragged_cross_bs,
+                cross_bs=tree_config.ragged_graph_mode == "cross_bs",
+                global_sizes=global_sizes,
             )
             self._capture_descs[CUDAGraphMode.FULL] = descs
             if (decode_descs := getattr(self, "_decode_descs", None)) is not None:
                 decode_descs.clear()
             if sparse:
-                self._candidates = sparse_ragged_candidates(descs, self.lora_capture_cases)
+                if global_mode:
+                    self._candidates = global_ragged_candidates(
+                        descs, self.lora_capture_cases, self.max_num_reqs, query_len
+                    )
+                else:
+                    self._candidates = sparse_ragged_candidates(descs, self.lora_capture_cases)
                 logger.info(
                     "Sparse Ragged FULL capture: %d exact graphs, %d uniform graphs",
                     sum(d.uniform_token_count is None for d in descs),

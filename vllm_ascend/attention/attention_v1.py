@@ -562,7 +562,13 @@ class AscendAttentionMetadataBuilder(AttentionMetadataBuilder[AscendMetadata]):
                 if not (
                     self.tree_ragged_verify and not metadata.num_prefills
                     and metadata.attn_mask.ndim == 2 and 0 < real < batch_size
-                    and ragged_slots_match(real, batch_size)
+                    and ragged_slots_match(
+                        real, batch_size,
+                        global_limit=(
+                            self.vllm_config.scheduler_config.max_num_seqs
+                            if getattr(tree_config, "ragged_graph_mode", None) == "global" else None
+                        ),
+                    )
                     and bool((decode_widths[:real] > 0).all())
                     and bool((decode_widths[real:] == 0).all())
                 ):

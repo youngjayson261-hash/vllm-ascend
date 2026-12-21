@@ -290,6 +290,7 @@ class AscendTreeMambaHybridModelState(AscendMambaHybridModelState):
         num_decode_draft_tokens_cpu = None
         root_only_tree = False
         one_ragged = False
+        global_limit = None
         if not for_capture:
 
             draft_counts = np.full(num_reqs, -1, dtype=np.int32)
@@ -301,6 +302,8 @@ class AscendTreeMambaHybridModelState(AscendMambaHybridModelState):
 
                     tree_config = get_tree_spec_config(self.vllm_config)
                     root_only_tree = tree_config is not None and tree_config.ragged_verify
+                    if root_only_tree and getattr(tree_config, "ragged_graph_mode", None) == "global":
+                        global_limit = self.vllm_config.scheduler_config.max_num_seqs
                 has_tree_drafts = drafts >= 0 if root_only_tree else drafts > 0
                 is_verify = ~is_prefilling_np & has_tree_drafts & (scheduled == drafts + 1) & (scheduled <= tree_slots)
                 draft_counts[:real_reqs] = np.where(is_verify, drafts, -1)
@@ -358,9 +361,10 @@ class AscendTreeMambaHybridModelState(AscendMambaHybridModelState):
         )
         # Only the host metadata builder sees physical padding. Request
         # sampling, masks, and state commit still see the live R requests.
+        row_limit = global_limit if global_limit is not None else MAX_RAGGED_ROWS
         cross = (
             root_only_tree and not for_capture and not input_batch.is_dummy
-            and cudagraph_mode == CUDAGraphMode.FULL and 0 < real_reqs < num_reqs <= MAX_RAGGED_ROWS
+            and cudagraph_mode == CUDAGraphMode.FULL and 0 < real_reqs < num_reqs <= row_limit
             and not self.vllm_config.scheduler_config.async_scheduling
             and desc is not None and desc.uniform_token_count is None
             and desc.max_query_len == tree_slots == 65
@@ -371,7 +375,7 @@ class AscendTreeMambaHybridModelState(AscendMambaHybridModelState):
         if cross:
             from vllm_ascend.worker.v2.spec_decode.tree.admitted_width import ragged_slots_match
 
-            cross = ragged_slots_match(real_reqs, num_reqs)
+            cross = ragged_slots_match(real_reqs, num_reqs, global_limit=global_limit)
         # Uniform real-only FULL batches already have token-major Tree rows.
         # Keep mixed, truncated and padded batches on the generic metadata path.
         if (
@@ -442,8 +446,9 @@ class AscendTreeMambaHybridModelState(AscendMambaHybridModelState):
                         attn_groups,
                         req_key,
                         query_widths=tuple(int(width) for width in exact_widths),
+                        global_limit=global_limit,
                     )
-                    if root_only_tree and 1 <= num_reqs <= MAX_RAGGED_ROWS and cudagraph_mode == CUDAGraphMode.FULL:
+                    if root_only_tree and 1 <= num_reqs <= row_limit and cudagraph_mode == CUDAGraphMode.FULL:
                         from vllm_ascend.worker.v2.spec_decode.tree.ragged_replay import build_ragged_metadata
 
                         build = build_ragged_metadata
@@ -641,6 +646,7 @@ class AscendTreeMambaHybridModelState(AscendMambaHybridModelState):
         *,
         query_width: int | None = None,
         query_widths: tuple[int, ...] | None = None,
+        global_limit: int | None = None,
     ) -> None:
         """Create the shared draft-tree geometry before the layer loop.
 
@@ -706,4 +712,5 @@ class AscendTreeMambaHybridModelState(AscendMambaHybridModelState):
             query_width=query_width,
             query_widths=query_widths,
             geometry_cache=geometry_cache,
+            global_limit=global_limit,
         )

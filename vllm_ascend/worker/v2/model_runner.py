@@ -158,6 +158,7 @@ from vllm_ascend.worker.v2.spec_decode.tree.admitted_prerun import (
 )
 from vllm_ascend.worker.v2.spec_decode.tree.admitted_width import (
     AdmittedWidthStats,
+    global_ragged_slots,
     narrow_scheduler_output,
     pad_ragged_offsets,
     ragged_slots_match,
@@ -305,6 +306,10 @@ class NPUModelRunner(GPUModelRunner):
         # AscendRequestState has extra `num_computed_tokens_cpu` attribute.
         # so reinitialize req_states here.
         self.tree_shape = TreeShape.from_config(self.vllm_config)
+        tree_config = get_tree_spec_config(self.vllm_config) if self.tree_shape is not None else None
+        self._ragged_global_limit = (
+            self.max_num_reqs if getattr(tree_config, "ragged_graph_mode", None) == "global" else None
+        )
         self.req_states: AscendRequestState = AscendRequestState(
             max_num_reqs=self.max_num_reqs,
             max_model_len=self.max_model_len,
@@ -1807,10 +1812,15 @@ class NPUModelRunner(GPUModelRunner):
         graph_num_reqs = batch_desc.num_reqs
         ragged_tree_graph = self._is_ragged_tree_graph(batch_desc)
         if getattr(scheduler_output, "_ascend_ragged_packed", False) and not batch_req_state.has_prefill:
-            if not ragged_tree_graph or not ragged_slots_match(
-                len(scheduler_output.num_scheduled_tokens), graph_num_reqs
-            ):
+            real = len(scheduler_output.num_scheduled_tokens)
+            limit = getattr(self, "_ragged_global_limit", None)
+            if not ragged_tree_graph or not ragged_slots_match(real, graph_num_reqs, global_limit=limit):
                 raise RuntimeError(f"Packed Ragged verification requires its matching FULL graph: {batch_desc}")
+            if limit is not None and (
+                not 2 * real <= num_tokens <= batch_desc.num_tokens
+                or graph_num_reqs != global_ragged_slots(batch_desc.num_tokens, limit)
+            ):
+                raise RuntimeError(f"Incompatible global Ragged FULL layout: {real=}, {num_tokens=}, {batch_desc=}")
         global_graph_num_reqs = (
             self.pcp_manager.get_global_graph_num_reqs(batch_desc) if self.pcp_manager is not None else None
         )
@@ -2611,7 +2621,10 @@ class NPUModelRunner(GPUModelRunner):
                     num_tokens_padded,
                     query_start_loc_np[: num_reqs + 1].tolist(),
                 )
-            return pad_ragged_offsets(query_start_loc_np, num_reqs, descriptor_num_reqs)
+            return pad_ragged_offsets(
+                query_start_loc_np, num_reqs, descriptor_num_reqs,
+                global_limit=getattr(self, "_ragged_global_limit", None),
+            )
         query_len = uniform_query_len or self.decode_query_len
         # This checks query lengths, not request phase: short prefills can also
         # match. Graph dispatch is responsible for excluding incompatible prefills.

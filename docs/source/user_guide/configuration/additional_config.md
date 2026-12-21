@@ -436,10 +436,9 @@ a float in `[0, 1]` that defaults to 0. A null value, an empty object, or an
 probability of its path (the product of the draft probabilities from the root).
 A node is admitted only when that probability is at least `tau`; the tree is
 selected best-first, so the admitted nodes are the top-scoring prefix of the
-layout and the verifier only ever looks at them. Requests the draft is unsure
-about therefore verify a short subtree instead of spending the budget on
-low-probability branches. The verification width itself stays `budget + 1` rows
-per request, and `tau: 0` keeps the upstream behavior bit for bit.
+layout and the verifier only ever looks at them. Unless `ragged_verify` is
+enabled, the physical verification width stays at `budget + 1` rows per request.
+The default `tau: 0` leaves pruning disabled.
 
 ```json
 {
@@ -456,3 +455,60 @@ Asynchronous scheduling reserves space for every proposed tree node.
 
 MegaTree uses greedy verification and a draft checkpoint with contiguous
 rank-256 BF16 codebooks. Keep the pipeline and context parallel sizes at 1.
+
+#### Shared Ragged verification graphs
+
+With `ragged_verify` enabled, `ragged_graph_mode` controls the target graph
+layout. The default `exact` mode keeps exact request counts. `sparse` uses
+per-count capacities up to 16 requests. `cross_bs` uses power-of-two request
+bands for a service limit of 16 or 32. To make packed decode batches share
+the same list of token capacities across request counts, use `global`.
+
+| Field in `tree_spec_config` | Type | Default | Effect |
+| --- | --- | --- | --- |
+| `ragged_graph_mode` | string | `"exact"` | Selects `exact`, `sparse`, `cross_bs` or `global` for Ragged verification. |
+| `ragged_graph_sizes` | array of integers or null | `null` | Restricts the global packed target to the listed compilation sizes. Rejects a non-null list in other modes. |
+| `ragged_min_graph_tokens` | integer | `0` | Filters smaller target capacities while retaining the draft compilation sizes. |
+
+Global mode requires the V2 runner, synchronous scheduling
+(`--no-async-scheduling`), FULL graphs, FA3 verification, a budget of 64
+and positive `tau`. For example, with `--max-num-seqs 4` use this
+`--additional-config` together with the compilation settings below.
+
+```json
+{
+  "tree_spec_config": {
+    "budget": 64,
+    "tau": 0.1,
+    "verify_attention_backend": "fa3",
+    "ragged_verify": true,
+    "ragged_graph_mode": "global",
+    "ragged_graph_sizes": [16, 50, 65, 75, 90, 130, 195, 260]
+  }
+}
+```
+
+```json
+{
+  "cudagraph_mode": "FULL",
+  "cudagraph_capture_sizes": [16, 32, 48, 50, 64, 65, 75, 90, 130, 195, 260]
+}
+```
+
+For a service limit `M = max_num_seqs`, include each selected size in
+`cudagraph_capture_sizes`. Keep draft capture sizes and full-tree sizes in
+the compilation configuration. The optional `ragged_graph_sizes` restricts
+the packed target to a subset of those sizes. The default uses all eligible
+sizes from 2 through `65 * M`. The resulting set must cover `65 * M` after
+applying `ragged_min_graph_tokens`, which defaults to 0. The list is sorted
+and deduplicated at startup.
+
+For each packed pure decode step, the runner selects the smallest capacity
+`S` covering the physical query rows `T`. A request with zero draft nodes
+uses a root and one rejected placeholder. Thus `2 * R <= T` for `R` live
+requests. A graph captured with `min(M, S // 2)` request slots can serve every
+such batch. Unused slots repeat the final query offset and have zero query
+length. Token padding and empty request slots never become accepted drafts.
+When every request has all 64 drafts, the runner retains the full-width
+Uniform descriptor, even at a token capacity shared with a packed graph.
+Increasing `M` also requires sufficient KV, state and graph memory.

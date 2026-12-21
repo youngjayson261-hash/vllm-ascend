@@ -136,7 +136,36 @@ CROSS_BS = {
 MAX_RAGGED_ROWS = max(CROSS_BS)
 
 
-def ragged_slots_match(real: int, slots: int | None) -> bool:
+def global_ragged_slots(capacity: int, max_num_reqs: int) -> int:
+    """The largest legal live batch at S. A root always occupies at least two physical rows."""
+    return min(max_num_reqs, capacity // 2)
+
+
+def global_ragged_capacities(
+    sizes: Sequence[int], selected: Sequence[int], query_len: int, max_num_reqs: int
+) -> dict[int, tuple[int, ...]]:
+    """Build one FULL layout per S. The slot count is derived only at capture.
+
+    _ragged_physical_plan gives 2R <= T <= S. Thus R <= min(M, S // 2)
+    for every legal replay, including an entirely empty set of draft nodes.
+    No choice of S ever depends on the current live request count.
+    """
+    upper = query_len * max_num_reqs
+    catalog = sorted(set(selected))
+    if not catalog or catalog[0] < 2 or catalog[-1] != upper:
+        raise ValueError(f"Global Ragged sizes must be in [2, {upper}] and include {upper}")
+    missing = set(catalog).difference(sizes)
+    if missing:
+        raise ValueError(f"Global Ragged sizes missing from FA3 capture sizes: {sorted(missing)}")
+    return {
+        slots: tuple(tokens)
+        for slots, tokens in groupby(catalog, key=lambda s: global_ragged_slots(s, max_num_reqs))
+    }
+
+
+def ragged_slots_match(real: int, slots: int | None, *, global_limit: int | None = None) -> bool:
+    if global_limit is not None:
+        return slots is not None and 0 < real <= slots <= global_limit
     if real <= 0:
         return False
     if real == slots:
@@ -147,9 +176,9 @@ def ragged_slots_match(real: int, slots: int | None) -> bool:
     )
 
 
-def pad_ragged_offsets(qsl, real: int, slots: int):
+def pad_ragged_offsets(qsl, real: int, slots: int, *, global_limit: int | None = None):
     """Leave the real token range unchanged. Extra rows own no query or KV."""
-    if not ragged_slots_match(real, slots) or len(qsl) < slots + 1:
+    if not ragged_slots_match(real, slots, global_limit=global_limit) or len(qsl) < slots + 1:
         raise ValueError(f"Invalid Ragged FULL request counts: {real=}, {slots=}")
     if slots > real:
         qsl[real + 1 : slots + 1] = qsl[real]
@@ -182,6 +211,7 @@ def ragged_capture_descs(
     *,
     sparse: bool = False,
     cross_bs: bool = False,
+    global_sizes: Sequence[int] | None = None,
 ) -> list[Any]:
     """Capture fixed-request, static-capacity graphs for exact ragged steps.
 
@@ -192,6 +222,8 @@ def ragged_capture_descs(
     """
     if cross_bs and not sparse:
         raise ValueError("Cross-BS requires sparse Ragged capture")
+    if global_sizes is not None and (cross_bs or not sparse):
+        raise ValueError("Global Ragged sizes require sparse capture without request bands")
     req_sizes = (max_num_reqs,) if request_sizes is None else tuple(sorted({int(r) for r in request_sizes}))
     if not req_sizes or any(r < 1 or r > max_num_reqs for r in req_sizes):
         raise ValueError(f"invalid exact ragged request buckets {req_sizes} for max_num_reqs={max_num_reqs}")
@@ -205,7 +237,11 @@ def ragged_capture_descs(
             raise ValueError("sparse Ragged needs width 65 and a full-capacity graph for the largest request bucket")
         # The core may round or coalesce the raw capture sizes. Rebuild the
         # exact layouts from the schedule, not the union with draft sizes.
-        if cross_bs:
+        if global_sizes is not None:
+            if not templates or req_sizes != tuple(range(1, max_num_reqs + 1)):
+                raise ValueError("Global Ragged requires FULL templates and every live request count")
+            capacities = global_ragged_capacities(sizes, global_sizes, query_len, max_num_reqs)
+        elif cross_bs:
             if max_num_reqs not in (16, 32) or req_sizes != tuple(range(1, max_num_reqs + 1)):
                 raise ValueError("Cross-BS needs the full 1..16 or 1..32 range")
             capacities = {b: band for b, band in CROSS_BS.items() if b <= max_num_reqs}
@@ -213,7 +249,7 @@ def ragged_capture_descs(
                 raise ValueError("Missing FA3 capture size for a cross-BS band")
         else:
             capacities = {r: sparse_ragged_capacities(r) for r in req_sizes}
-        if 1 in capacities:
+        if global_sizes is None and 1 in capacities:
             bonus = tuple(t for t in (16,) if t in sizes)
             capacities[1] = (*bonus, *capacities[1])
         uniform = {(d.num_reqs, d.num_active_loras) for d in out}
@@ -284,6 +320,37 @@ def token_keyed_candidates(descs: Sequence[Any], lora_cases: Sequence[int]) -> d
             for i in range(start, num_tokens + 1):
                 table.setdefault((i, lora), []).extend(matching)
             start = num_tokens + 1
+    return table
+
+
+def global_ragged_candidates(
+    descs: Sequence[Any], lora_cases: Sequence[int], max_num_reqs: int, query_len: int
+) -> dict[tuple[int, int], list[Any]]:
+    """Index packed and full-width graphs separately, including coincident token counts.
+
+    Uniform entries must come first. The core accepts a varlen descriptor
+    for a uniform batch, but that would use the wrong mask and topology.
+    """
+    uniform = [d for d in descs if d.uniform_token_count is not None]
+    packed = [d for d in descs if d.uniform_token_count is None]
+    table = token_keyed_candidates(uniform, lora_cases)
+    shared = token_keyed_candidates(packed, lora_cases)
+    for lora in lora_cases:
+        for r in range(1, max_num_reqs + 1):
+            if not any(
+                d.num_reqs == r and d.uniform_token_count == query_len
+                for d in table.get((r * query_len, lora), ())
+            ):
+                raise ValueError(f"Missing Uniform FULL layout for R={r}, LoRA={lora}")
+        if (query_len * max_num_reqs, lora) not in shared:
+            raise ValueError(f"Incomplete global Ragged FULL coverage for LoRA={lora}")
+    for key, matches in shared.items():
+        if len(matches) != 1:
+            raise ValueError(f"Ambiguous global Ragged FULL layout at {key}")
+        desc = matches[0]
+        if desc.num_reqs != global_ragged_slots(desc.num_tokens, max_num_reqs) or desc.max_query_len != query_len:
+            raise ValueError(f"Invalid global Ragged FULL descriptor: {desc}")
+        table.setdefault(key, []).append(desc)
     return table
 
 
