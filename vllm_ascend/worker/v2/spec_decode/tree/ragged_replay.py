@@ -197,6 +197,10 @@ class RaggedStep:
 def build_ragged_metadata(**kwargs):
     model = kwargs["model_specific_attn_metadata"]
     tree = model.shared_gdn_tree
+    if tree is not None and tree.device_total is not None:
+        # The CPU row widths are placeholders. Preserve the B-row device
+        # geometry on every call, including a global graph with R < B.
+        return build_attn_metadata(**kwargs)
     if tree is not None and kwargs["num_actual_reqs"] < tree.rows:
         # On a cache miss use the original R-aware generic path. The fast
         # callback alone may bind a padded tree into graph-sized buffers.

@@ -528,6 +528,12 @@ class TreeSpecConfig:
     path) is at least ``tau``, and the verifier only ever looks at the admitted
     nodes. ``0`` (default) keeps the upstream behavior unchanged.
 
+    With device_graph_sizes the threshold defines the initial tree only.
+    Each live R uses the corresponding row of the offline capacity table.
+    In global mode the selected values must belong to ragged_graph_sizes.
+    The device removes or restores nodes to match the physical capacity.
+    Optional device_graph_options captures alternative S per R for exact calibration.
+
     The default ragged_graph_mode keeps exact request counts. The sparse
     mode uses per-count token capacities for up to 16 requests. The cross_bs
     mode captures power-of-two request slots for a maximum of 16 or 32
@@ -541,15 +547,59 @@ class TreeSpecConfig:
     """
 
     budget: int = Field(ge=1, le=128, strict=True)
-    candidate_size: Literal[64] = 64
+    candidate_size: Literal[8, 64] = 64
     tau: float = Field(default=0.0, ge=0.0, le=1.0)
     verify_attention_backend: Literal["fia", "fa3"] = "fia"
     ragged_verify: bool = False
     ragged_graph_mode: Literal["exact", "sparse", "cross_bs", "global"] = "exact"
     ragged_min_graph_tokens: int = Field(default=0, ge=0)
     ragged_graph_sizes: tuple[StrictInt, ...] | None = None
+    # For this tau, slot R-1 fixes the packed capacity for R decode requests.
+    device_graph_sizes: tuple[StrictInt, ...] | None = None
+    # Optional additional capacities per live request count for the calibration
+    # run. Evaluation uses the single offline-selected table above.
+    device_graph_options: tuple[tuple[StrictInt, ...], ...] | None = None
 
     def validate_runtime(self, vllm_config: VllmConfig) -> None:
+        if self.device_graph_options is not None and self.device_graph_sizes is None:
+            raise ValueError("device_graph_options requires an initial device_graph_sizes table")
+        if self.device_graph_sizes is not None:
+            if not (
+                self.ragged_verify
+                and self.tau > 0
+                and self.ragged_graph_mode in ("exact", "global")
+                and self.verify_attention_backend == "fa3"
+                and self.budget == 32
+            ):
+                raise ValueError("Device allocation requires exact or global Ragged FA3, budget 32 and positive tau")
+            if (
+                vllm_config.scheduler_config.async_scheduling
+                or vllm_config.model_config.enforce_eager
+                or vllm_config.parallel_config.data_parallel_size != 1
+            ):
+                raise ValueError("Device allocation requires synchronous graph execution with DP=1")
+            mode = vllm_config.compilation_config.cudagraph_mode
+            if getattr(mode, "name", mode) != "FULL":
+                raise ValueError("Device tree allocation requires FULL capture and replay")
+            if len(self.device_graph_sizes) != vllm_config.scheduler_config.max_num_seqs:
+                raise ValueError("Provide one device capacity per request count")
+            if not 1 <= len(self.device_graph_sizes) <= 32:
+                raise ValueError("Device allocation supports 1..32 requests")
+            if self.device_graph_options is not None and len(self.device_graph_options) != len(self.device_graph_sizes):
+                raise ValueError("Provide a calibration row for every request count")
+            if self.ragged_graph_mode == "global":
+                if self.device_graph_options is not None:
+                    raise ValueError("device_graph_options is only available for exact calibration")
+                upper = (self.budget + 1) * len(self.device_graph_sizes)
+                catalog = self.ragged_graph_sizes
+                if not catalog or min(catalog) < 2 or max(catalog) != upper:
+                    raise ValueError(f"Global device allocation requires an explicit catalog ending at {upper}")
+                if any(s < self.ragged_min_graph_tokens or s not in catalog for s in self.device_graph_sizes):
+                    raise ValueError("Each preselected device capacity must be a captured global Ragged size")
+            for r, s in enumerate(self.device_graph_sizes, 1):
+                options = (s,) if self.device_graph_options is None else self.device_graph_options[r - 1]
+                if s not in options or any(not 2 * r <= n <= (self.budget + 1) * r for n in options):
+                    raise ValueError(f"Invalid device tree capacities for R={r}: {s}, {options}")
         if self.ragged_graph_sizes is not None and self.ragged_graph_mode != "global":
             raise ValueError("ragged_graph_sizes applies only to global Ragged graphs")
         if self.ragged_graph_mode == "global":
@@ -558,7 +608,7 @@ class TreeSpecConfig:
             mode = vllm_config.compilation_config.cudagraph_mode
             if vllm_config.model_config.enforce_eager or getattr(mode, "name", mode) != "FULL":
                 raise ValueError("Global Ragged graphs require FULL capture and replay")
-        if self.ragged_graph_mode != "exact" and not (
+        if self.ragged_graph_mode != "exact" and self.device_graph_sizes is None and not (
             self.ragged_verify and self.tau > 0 and self.budget == 64 and self.verify_attention_backend == "fa3"
         ):
             raise ValueError("Sparse tree graphs require Ragged FA3 with 64 draft slots and positive tau")

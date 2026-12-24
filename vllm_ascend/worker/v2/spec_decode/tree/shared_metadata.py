@@ -42,6 +42,8 @@ class SharedGDNTreeMetadata:
     page_batch: "GDNTreePageBatch | None" = field(default=None, repr=False, compare=False)
     exact_ragged_geometry: TreeVerifyGeometry | None = field(default=None, repr=False, compare=False)
     global_limit: int | None = None
+    # Device allocation uses a known total, never a host vector of true widths.
+    device_total: int | None = None
     _written_graph_inputs: set[int] = field(default_factory=set, init=False, repr=False, compare=False)
 
     @classmethod
@@ -60,6 +62,8 @@ class SharedGDNTreeMetadata:
         page_batch: "GDNTreePageBatch | None" = None,
         query_width: int | None = None,
         query_widths: tuple[int, ...] | None = None,
+        device_query_start_loc: torch.Tensor | None = None,
+        device_total: int | None = None,
         geometry_cache: dict | None = None,
         global_limit: int | None = None,
     ) -> "SharedGDNTreeMetadata":
@@ -94,11 +98,27 @@ class SharedGDNTreeMetadata:
             if len(query_widths) != rows or any(not 1 <= w <= slots for w in query_widths[:live]):
                 raise ValueError(f"Invalid widths for {rows} tree slots: {query_widths}.")
         device = parents.device
+        if (device_query_start_loc is None) != (device_total is None):
+            raise ValueError("Device allocation requires both the packed boundaries and the graph token count.")
         key = None
         if geometry_cache is not None and rows == 1 and slots == 65 and query_widths is not None:
             stream = torch.npu.current_stream(device).npu_stream if device.type == "npu" else 0
             key = (device, stream, query_widths[0])
-        if key is not None and key in geometry_cache:
+        if device_query_start_loc is not None:
+            if not (
+                query_widths is None
+                and query_width is None
+                and device_total is not None
+                and rows * 2 <= device_total <= rows * slots
+                and device_query_start_loc.shape == (rows + 1,)
+                and device_query_start_loc.device == device
+                and device_query_start_loc.dtype == torch.int32
+            ):
+                raise ValueError("Invalid device tree boundaries or packed capacity.")
+            # Do not cache by the host graph key: row membership can change at constant S.
+            row_widths = device_query_start_loc[1:] - device_query_start_loc[:-1]
+            exact_ragged_geometry = compute_tree_verify_geometry(row_widths, rows, slots, device_total)
+        elif key is not None and key in geometry_cache:
             row_widths, exact_ragged_geometry = geometry_cache[key]
         else:
             row_widths = (
@@ -151,7 +171,11 @@ class SharedGDNTreeMetadata:
                 page_batch=page_batch,
                 exact_ragged_geometry=exact_ragged_geometry,
                 global_limit=global_limit,
+                device_total=device_total,
             )
+        if device_query_start_loc is not None:
+            # The reference topology validates widths on the host.
+            raise RuntimeError("Device-allocated GDN trees require the fused topology.")
         chain_parents = torch.arange(slots - 1, device=device, dtype=torch.long)
         parent_columns = torch.where(num_nodes[:, None] > 0, parents.to(torch.long), chain_parents[None, :])
         root_column = (num_accepted_tokens.to(torch.long) - 1).clamp(min=0).unsqueeze(1)
@@ -184,6 +208,8 @@ class SharedGDNTreeMetadata:
     @property
     def width(self) -> int:
         """Uniform token width; mixed-width steps must use ``query_widths``."""
+        if self.device_total is not None:
+            raise ValueError("The width of a device-allocated GDN tree is not host-visible.")
         if self.query_widths is not None:
             if all(width == self.query_widths[0] for width in self.query_widths):
                 return self.query_widths[0]
@@ -244,7 +270,7 @@ class SharedGDNTreeMetadata:
         """
         self._check_state_table(state_indices)
         self._check_state_table(init_state_indices)
-        if self.query_widths is not None:
+        if self.query_widths is not None or self.device_total is not None:
             if row_width is not None:
                 raise ValueError("row_width cannot override an exact per-request width plan.")
             if self.exact_ragged_geometry is None:
@@ -255,7 +281,7 @@ class SharedGDNTreeMetadata:
                 None,
                 state_indices,
                 init_state_indices,
-                sum(self.query_widths),
+                self.device_total if self.device_total is not None else sum(self.query_widths),
                 geometry=self.exact_ragged_geometry,
                 out=out,
             )

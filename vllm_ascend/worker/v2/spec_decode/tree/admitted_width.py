@@ -212,6 +212,7 @@ def ragged_capture_descs(
     sparse: bool = False,
     cross_bs: bool = False,
     global_sizes: Sequence[int] | None = None,
+    device_options: Sequence[Sequence[int]] | None = None,
 ) -> list[Any]:
     """Capture fixed-request, static-capacity graphs for exact ragged steps.
 
@@ -232,9 +233,20 @@ def ragged_capture_descs(
     for desc in descs:
         if desc.num_ubatches == 1:
             templates.setdefault((desc.num_active_loras, desc.max_query_len), desc)
-    if sparse:
-        if query_len != 65 or max(sizes, default=0) < query_len * max(req_sizes):
-            raise ValueError("sparse Ragged needs width 65 and a full-capacity graph for the largest request bucket")
+    if device_options is not None:
+        # Device allocation fixes S before dispatch. Capture only explicitly
+        # scheduled pairs; never the cross product of all R and the draft table.
+        if sparse or query_len != 33 or len(device_options) != max_num_reqs or not templates:
+            raise ValueError("Device allocation requires exact Packed 33-slot FULL templates for every R")
+        capacities = {r: tuple(sorted(set(row))) for r, row in enumerate(device_options, 1)}
+        allowed = set(sizes)
+        for r, row in capacities.items():
+            if not row or any(not 2 * r <= s <= query_len * r or s not in allowed for s in row):
+                raise ValueError(f"Invalid or missing FA3 capture sizes for R={r}: {row}")
+    elif sparse:
+        supported_widths = (33, 65) if global_sizes is not None else (65,)
+        if query_len not in supported_widths or max(sizes, default=0) < query_len * max(req_sizes):
+            raise ValueError(f"Sparse Ragged needs width in {supported_widths} and a full-capacity graph")
         # The core may round or coalesce the raw capture sizes. Rebuild the
         # exact layouts from the schedule, not the union with draft sizes.
         if global_sizes is not None:
@@ -575,6 +587,27 @@ def _ragged_physical_plan(plan: VerifyWidthPlan) -> VerifyWidthPlan:
         return plan
     widths = tuple(2 if w == 1 else w for w in plan.widths)
     return VerifyWidthPlan(plan.req_ids, widths, sum(widths), max(widths))
+
+
+def compact_device_batch(schedule: Any, budget: int, sizes: Sequence[int]) -> Any:
+    """Private CPU placeholder for dispatch only. Never change the engine's KV reservation."""
+    tokens = schedule.num_scheduled_tokens
+    drafts = schedule.scheduled_spec_decode_tokens
+    if not tokens or not drafts:
+        return schedule
+    if any(n != budget + 1 or len(drafts.get(req, ())) != budget for req, n in tokens.items()):
+        # Prompt/mixed steps keep the original schedule and per-row masking.
+        return schedule
+    r = len(tokens)
+    s = sizes[r - 1]
+    base, tail = divmod(s, r)
+    widths = tuple(base + int(i < tail) for i in range(r))
+    plan = VerifyWidthPlan(tuple(tokens), widths, s, max(widths))
+    narrowed = narrow_scheduler_output_to_plan(schedule, plan, budget=budget)
+    narrowed._ascend_ragged_packed = True
+    narrowed._ascend_ragged_width = plan.uniform_width
+    narrowed._tree_device_capacity = s
+    return narrowed
 
 
 def take_ragged_step(

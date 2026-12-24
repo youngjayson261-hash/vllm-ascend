@@ -300,6 +300,7 @@ class AscendAttentionMetadataBuilder(AttentionMetadataBuilder[AscendMetadata]):
             tree_config is not None and tree_config.verify_attention_backend == "fa3"
         )
         self.tree_ragged_verify = tree_config is not None and tree_config.ragged_verify
+        self.tree_device_graphs = bool(getattr(tree_config, "device_graph_sizes", None))
         self.block_size = getattr(kv_cache_spec, "block_size", None)
         self.max_num_reqs = scheduler_config.max_num_seqs
         self.capture_sizes = set(self.compilation_config.cudagraph_capture_sizes or [])
@@ -455,7 +456,21 @@ class AscendAttentionMetadataBuilder(AttentionMetadataBuilder[AscendMetadata]):
                     and common_attn_metadata.num_input_tokens > actual_seq_lengths_q[-1]
                 ):
                     actual_seq_lengths_q = actual_seq_lengths_q + [common_attn_metadata.num_input_tokens]
-        if not self.tree_spec_enabled:
+        if getattr(common_attn_metadata, "tree_device_widths", False):
+            if not (
+                self.tree_device_graphs
+                and self.tree_fa3_enabled
+                and self.tree_ragged_verify
+                and num_decodes == num_reqs
+                and not num_prefills
+                and attn_mask is not None
+                and attn_mask.ndim == 2
+            ):
+                raise RuntimeError("Device tree boundaries require packed FA3 decode.")
+            # The FA3 scheduler and the captured kernel consume the real device
+            # lengths and QSL. Keep only host-side shape information for FIA.
+            seq_lens_list = common_attn_metadata.seq_lens_cpu_upper_bound[:num_reqs].tolist()
+        elif not self.tree_spec_enabled:
             seq_lens_list = seq_lens.tolist()
         elif common_attn_metadata.seq_lens_host_exact:
             seq_lens_list = common_attn_metadata.seq_lens_cpu[:num_reqs].tolist()
@@ -550,6 +565,11 @@ class AscendAttentionMetadataBuilder(AttentionMetadataBuilder[AscendMetadata]):
         decode_widths = decode_qsl_cpu.diff()
         num_tokens = int(decode_qsl_cpu[-1])
         width = tree_batch_width(num_tokens, batch_size)
+        device_graphs = getattr(self, "tree_device_graphs", False)
+        if device_graphs and self.tree_ragged_verify and not metadata.num_prefills and metadata.attn_mask.ndim == 2:
+            # Both capture and replay must agree on the per-request upper
+            # bound even when the host evenly splits a short graph.
+            width = self.decode_threshold
         if width is None:
             tree_config = get_tree_spec_config(self.vllm_config)
             if bool((decode_widths <= 0).any()):
@@ -601,6 +621,11 @@ class AscendAttentionMetadataBuilder(AttentionMetadataBuilder[AscendMetadata]):
             (qsl.data_ptr(), seq_lens.data_ptr(), block_tables.data_ptr()),
             num_input_tokens, width, False,
         )
+        if device_graphs:
+            # Several (R,S) pairs can reuse S and the same backing tensors.
+            # Their tilings have different lengths and must retain the exact
+            # storage bound when the matching graph was captured.
+            graph_key += (batch_size, bool(metadata.num_prefills))
         scheduler = self.fa3_scheduler_buffers.setdefault(graph_key, {}) if graph_capture_size else {}
         for spec in self.fa3_scheduler_specs:
             (num_heads, num_kv_heads, head_size, dtype, scale,

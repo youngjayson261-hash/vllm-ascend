@@ -38,6 +38,11 @@ class AscendDFlash2TreeSpeculator(AscendDFlashSpeculator):
         # tau=0 keeps the upstream layout and tree graph byte for byte: no
         # score buffer, no pruning pass, no extra kernel argument.
         self.tau = tree_cfg.tau
+        self.device_budget = None
+        if getattr(tree_cfg, "device_graph_sizes", None):
+            from vllm_ascend.worker.v2.spec_decode.tree.device_budget import DeviceTreeBudget
+
+            self.device_budget = DeviceTreeBudget(self.max_num_reqs, self.budget, self.tau, device)
         self.tree_shape = TreeShape(self.num_speculative_steps, self.budget)
         self.tree_graph_stats = TreeGraphStats()
         self.tree_builder: DFlash2MegaTreeBuilder
@@ -311,7 +316,9 @@ class AscendDFlash2TreeSpeculator(AscendDFlashSpeculator):
             root_token_ids,
             self._view_tree_layout(num_reqs),
         )
-        if self.tau > 0:
+        # Fixed-capacity device allocation needs the complete visibility and
+        # scores. The next batch may have a different request order or size.
+        if self.tau > 0 and getattr(self, "device_budget", None) is None:
             apply_confidence_prune(self.tree, tau=self.tau)
 
     def _capture_tree_graphs(self) -> None:

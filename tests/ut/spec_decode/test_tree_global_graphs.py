@@ -142,6 +142,41 @@ class TestGlobalRaggedGraphs(unittest.TestCase):
             with self.assertRaises(ValueError):
                 admitted.global_ragged_candidates(broken, [0], 32, 65)
 
+    def test_global_device_capacity_keeps_uniform_separate(self):
+        grid = (16, 33, 48, 66, 132)
+        template = _Desc(33, 1, uniform_token_count=33, max_query_len=33)
+        descs = admitted.ragged_capture_descs(
+            [template], sorted(set(grid) | {99}), 33, 4, range(1, 5), sparse=True, global_sizes=grid
+        )
+        shapes = {(d.num_reqs, d.num_tokens, d.uniform_token_count) for d in descs}
+        for r in range(1, 5):
+            self.assertIn((r, 33 * r, 33), shapes)
+        for s in grid:
+            self.assertIn((min(4, s // 2), s, None), shapes)
+        self.assertEqual(len(shapes), 9)
+
+    def test_device_capacity_uses_actual_requests_and_preserves_scheduler(self):
+        tokens = {"x": 33, "y": 33, "z": 33}
+        drafts = {key: list(range(32)) for key in tokens}
+        batch = SimpleNamespace(
+            num_scheduled_tokens=tokens,
+            total_num_scheduled_tokens=99,
+            scheduled_spec_decode_tokens=drafts,
+        )
+        sizes = (16, 24, 40, 56)
+        out = admitted.compact_device_batch(batch, 32, sizes)
+        self.assertTrue(out._ascend_ragged_packed)
+        self.assertEqual(out._tree_device_capacity, 40)
+        self.assertEqual(out.num_scheduled_tokens, {"x": 14, "y": 13, "z": 13})
+        self.assertEqual(batch.total_num_scheduled_tokens, 99)
+        self.assertEqual(list(tokens.values()), [33] * 3)
+        self.assertEqual([len(v) for v in drafts.values()], [32] * 3)
+        out = admitted.compact_device_batch(batch, 32, (33, 66, 99, 132))
+        self.assertTrue(out._ascend_ragged_packed)
+        self.assertEqual(out._tree_device_capacity, 99)
+        tokens["x"] = 17
+        self.assertIs(admitted.compact_device_batch(batch, 32, sizes), batch)
+
 
 if __name__ == "__main__":
     unittest.main()

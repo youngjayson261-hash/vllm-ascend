@@ -47,7 +47,7 @@ def _pack_dflash2_score_operands_kernel(
 def _compute_dflash2_transition_bias(ids, hidden, root, pred, succ):
     requests, depth, candidates = ids.shape
     rank = hidden.shape[-1]
-    rows = 16
+    rows = min(16, candidates)
     left = pred.new_empty((requests * depth, candidates, rank))
     right = succ.new_empty(left.shape)
     _pack_dflash2_score_operands_kernel[(requests * depth * candidates // rows,)](

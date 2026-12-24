@@ -158,6 +158,7 @@ from vllm_ascend.worker.v2.spec_decode.tree.admitted_prerun import (
 )
 from vllm_ascend.worker.v2.spec_decode.tree.admitted_width import (
     AdmittedWidthStats,
+    compact_device_batch,
     global_ragged_slots,
     narrow_scheduler_output,
     pad_ragged_offsets,
@@ -307,6 +308,7 @@ class NPUModelRunner(GPUModelRunner):
         # so reinitialize req_states here.
         self.tree_shape = TreeShape.from_config(self.vllm_config)
         tree_config = get_tree_spec_config(self.vllm_config) if self.tree_shape is not None else None
+        self._tree_device_sizes = getattr(tree_config, "device_graph_sizes", None)
         self._ragged_global_limit = (
             self.max_num_reqs if getattr(tree_config, "ragged_graph_mode", None) == "global" else None
         )
@@ -503,6 +505,8 @@ class NPUModelRunner(GPUModelRunner):
             self.req_states.tree_num_nodes[idx] = tree.num_nodes
             self.req_states.tree_first_child[idx] = tree.first_child
             self.req_states.tree_next_sibling[idx] = tree.next_sibling
+            if getattr(self, "_tree_device_sizes", None) is not None:
+                self.speculator.device_budget.record(idx, tree)
         # Close the per-step msprobe dump cycle on the normal last-PP-rank
         # path (v1 parity: v1 finalizes at the end of sample_tokens).
         self._finalize_dump_data()
@@ -995,6 +999,8 @@ class NPUModelRunner(GPUModelRunner):
         the full tree capacity (``_prerun_capacity``); once ``k`` is known the
         narrow inputs are derived from it (``_prerun_narrow``).
         """
+        if getattr(self, "_tree_device_sizes", None) is not None:
+            return compact_device_batch(scheduler_output, self.tree_shape.draft_node_budget, self._tree_device_sizes)
         readback = getattr(self.draft_tokens_handler, "admitted", None)
         if readback is None:
             return scheduler_output
@@ -1811,6 +1817,24 @@ class NPUModelRunner(GPUModelRunner):
         num_tokens_after_padding = max(num_tokens, batch_desc.num_tokens)
         graph_num_reqs = batch_desc.num_reqs
         ragged_tree_graph = self._is_ragged_tree_graph(batch_desc)
+        device_capacity = getattr(scheduler_output, "_tree_device_capacity", None)
+        device_counts = None
+        if device_capacity is not None:
+            real = len(batch_req_state.req_ids)
+            limit = self._ragged_global_limit
+            expected_slots = real if limit is None else global_ragged_slots(device_capacity, limit)
+            if (
+                not ragged_tree_graph
+                or not getattr(scheduler_output, "_ascend_ragged_packed", False)
+                or batch_req_state.has_prefill
+                or batch_desc.num_tokens != device_capacity
+                or num_tokens != device_capacity
+                or graph_num_reqs != expected_slots
+                or real > expected_slots
+                or real != len(scheduler_output.num_scheduled_tokens)
+                or self.adaptive_verification is not None
+            ):
+                raise RuntimeError(f"Invalid device Packed FULL: {batch_desc}, {device_capacity=}, {real=}")
         if getattr(scheduler_output, "_ascend_ragged_packed", False) and not batch_req_state.has_prefill:
             real = len(scheduler_output.num_scheduled_tokens)
             limit = getattr(self, "_ragged_global_limit", None)
@@ -1880,7 +1904,8 @@ class NPUModelRunner(GPUModelRunner):
             cu_num_logits_np = np.empty(num_reqs + 1, dtype=np.int32)
             cu_num_logits_np[0] = 0
             np.cumsum(num_logits, out=cu_num_logits_np[1:])
-            cu_num_logits = async_copy_to_gpu(cu_num_logits_np, device=self.device)
+            if device_capacity is None:
+                cu_num_logits = async_copy_to_gpu(cu_num_logits_np, device=self.device)
 
         adaptive_verification_manager = self.adaptive_verification
         adaptive_verification_active = (
@@ -1888,6 +1913,8 @@ class NPUModelRunner(GPUModelRunner):
         )
         num_scheduled_tokens_upper_bound = num_scheduled_tokens_np
         admitted_draft_kwargs = {}
+        if device_capacity is not None:
+            num_scheduled_tokens_upper_bound = np.full_like(num_scheduled_tokens_np, self.decode_query_len)
         if adaptive_verification_active:
             num_scheduled_tokens_np, cu_num_logits_np = adaptive_verification_manager.compact_batch(
                 num_draft_tokens_per_req, num_scheduled_tokens_np, cu_num_logits_np
@@ -1918,7 +1945,21 @@ class NPUModelRunner(GPUModelRunner):
             )
 
         query_start_loc = self.input_buffers.query_start_loc
-        async_copy_to_gpu(query_start_loc_np, out=query_start_loc)
+        if device_capacity is not None:
+            # Host layout is only a placeholder. Replay uses a stable allocation
+            # whose contents are calculated on the current stream for this batch.
+            cu_num_logits, offsets, k, device_counts = self.speculator.device_budget.reallocate_drafts(
+                idx_mapping, device_capacity, self.req_states
+            )
+            if k != total_num_draft_tokens or total_num_logits != device_capacity:
+                raise RuntimeError("Tree capacity does not match the physical draft slots")
+            query_start_loc[: num_reqs + 1].copy_(offsets)
+            if num_reqs_padded > num_reqs:
+                # Slots beyond the real requests must own no tokens. The host
+                # already knows S. Keep cu_num_logits at R+1 for sampling.
+                query_start_loc[num_reqs + 1 : num_reqs_padded + 1].fill_(device_capacity)
+        else:
+            async_copy_to_gpu(query_start_loc_np, out=query_start_loc)
 
         if adaptive_verification_active:
             num_scheduled_draft_tokens = total_num_draft_tokens
@@ -2088,7 +2129,9 @@ class NPUModelRunner(GPUModelRunner):
             idx_mapping_np=idx_mapping_np,
             expanded_idx_mapping=expanded_idx_mapping,
             expanded_local_pos=expanded_local_pos,
-            num_scheduled_tokens=num_scheduled_tokens_upper_bound,
+            num_scheduled_tokens=(
+                num_scheduled_tokens_np if device_capacity is not None else num_scheduled_tokens_upper_bound
+            ),
             num_tokens=num_tokens,
             num_tokens_after_padding=num_tokens_after_padding,
             num_draft_tokens=total_num_draft_tokens,
@@ -2135,6 +2178,9 @@ class NPUModelRunner(GPUModelRunner):
             input_batch.tree_parents = self.req_states.tree_parents[idx_mapping]
             input_batch.tree_first_child = self.req_states.tree_first_child[idx_mapping]
             input_batch.tree_next_sibling = self.req_states.tree_next_sibling[idx_mapping]
+            if getattr(self, "_tree_device_sizes", None) is not None:
+                input_batch.tree_device_widths = device_capacity is not None
+                self.speculator.device_budget.mask_batch(input_batch, device_counts)
             input_batch.kv_cache_positions = self.input_buffers.kv_cache_positions[:num_tokens_after_padding]
 
         # vLLM main (#57980) dropped the module-level maybe_partition_pcp_batch

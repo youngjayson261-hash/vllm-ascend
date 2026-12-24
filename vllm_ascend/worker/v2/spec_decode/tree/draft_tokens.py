@@ -37,7 +37,8 @@ class TreeDraftTokensHandler(DraftTokensHandler):
         self.req_states = req_states
         self.speculator = speculator
         self.admitted: AdmittedCountReadback | None = None
-        if speculator is not None and getattr(speculator, "tau", 0.0) > 0:
+        # Fixed-capacity verification has no host consumer for these counts.
+        if getattr(speculator, "tau", 0.0) > 0 and getattr(speculator, "device_budget", None) is None:
             self.admitted = AdmittedCountReadback(speculator.max_num_reqs, self.copy_stream)
 
     def set_draft_tokens(self, input_batch: InputBatch, draft_tokens: torch.Tensor) -> None:

@@ -258,6 +258,13 @@ class ModelAclGraphManager(ModelCudaGraphManager):
                 if raw_request_sizes
                 else default_sizes
             )
+            device_options = None
+            if getattr(tree_config, "device_graph_sizes", None) is not None and not global_mode:
+                request_sizes = tuple(range(1, self.max_num_reqs + 1))
+                device_options = tree_config.device_graph_options
+                if device_options is None:
+                    device_options = tuple((s,) for s in tree_config.device_graph_sizes)
+                logger.info("Device allocation FULL rows by R: %s", device_options)
             logger.info("exact ragged FULL capture request buckets: %s", request_sizes)
             # Ragged only. AddRmsNorm changed rounding at M=49 on 103.
             # Keep the configured capture sizes intact for the draft budget.
@@ -292,7 +299,22 @@ class ModelAclGraphManager(ModelCudaGraphManager):
                 sparse=sparse,
                 cross_bs=tree_config.ragged_graph_mode == "cross_bs",
                 global_sizes=global_sizes,
+                device_options=device_options,
             )
+            if global_mode and getattr(tree_config, "device_graph_sizes", None) is not None:
+                # R selects a capacity, but B is determined by S alone. Capture
+                # the entire shared catalog even if this tau only uses a subset.
+                packed = {(d.num_reqs, d.num_tokens) for d in descs if d.uniform_token_count is None}
+                required = {(global_ragged_slots(s, self.max_num_reqs), s) for s in global_sizes}
+                if packed != required or not set(tree_config.device_graph_sizes).issubset(global_sizes):
+                    raise RuntimeError("Global device allocation does not match captured FULL capacities")
+                logger.info("Device allocation target FULL graphs: %d packed, %d total", len(packed), len(descs))
+            elif device_options is not None:
+                packed = {(d.num_reqs, d.num_tokens) for d in descs if d.uniform_token_count is None}
+                required = {(r, s) for r, row in enumerate(device_options, 1) for s in row}
+                if packed != required:
+                    raise RuntimeError(f"Device FULL capture mismatch: {packed ^ required}")
+                logger.info("Device allocation target FULL graphs: %d packed, %d total", len(packed), len(descs))
             self._capture_descs[CUDAGraphMode.FULL] = descs
             if (decode_descs := getattr(self, "_decode_descs", None)) is not None:
                 decode_descs.clear()

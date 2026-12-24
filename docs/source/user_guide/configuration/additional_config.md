@@ -428,7 +428,7 @@ speculative configuration and add the following to `additional_config`.
 
 Omit `tree_spec_config` to keep the standard decoding path. When supplied, it
 must be an object with an integer `budget` from 1 through 128. Its optional
-fields are `candidate_size`, which defaults to 64 and must be 64, and `tau`,
+fields are `candidate_size`, which accepts 8 or 64 and defaults to 64, and `tau`,
 a float in `[0, 1]` that defaults to 0. A null value, an empty object, or an
 `enabled` field raises a configuration error.
 
@@ -439,6 +439,46 @@ selected best-first, so the admitted nodes are the top-scoring prefix of the
 layout and the verifier only ever looks at them. Unless `ragged_verify` is
 enabled, the physical verification width stays at `budget + 1` rows per request.
 The default `tau: 0` leaves pruning disabled.
+
+For Budget 32, you can preselect a Packed FULL graph for each active request
+count. This optional mode uses FA3, synchronous scheduling, DP 1, a positive
+`tau`, and at most 32 requests. Omit the device table to keep the original
+width selection. The following fields belong to `tree_spec_config`.
+
+| Field | Type | Default | Behavior |
+| --- | --- | --- | --- |
+| `device_graph_sizes` | list of integers | unset | One total row count per active request count, in order from 1 to `max_num_seqs`. |
+| `device_graph_options` | list of integer lists | unset | Optional extra capture sizes per request count for exact mode. Each row must include its selected size. |
+
+For example, a service with `max_num_seqs=4` can use these settings.
+
+```json
+{
+  "tree_spec_config": {
+    "budget": 32,
+    "candidate_size": 8,
+    "tau": 0.3,
+    "verify_attention_backend": "fa3",
+    "ragged_verify": true,
+    "ragged_graph_mode": "global",
+    "ragged_graph_sizes": [16, 24, 40, 56, 132],
+    "device_graph_sizes": [16, 24, 40, 56]
+  }
+}
+```
+
+Include the selected sizes, the rectangular full-tree sizes and the draft
+capture sizes in the compilation configuration. The global catalog must end
+at `33 * max_num_seqs`. With three active requests in this example the host
+dispatches 40 rows even if the client concurrency is four. For R active
+requests the total must be between 2R and 33R. Each request gets a root and
+at least one physical draft slot, which remains masked when no draft is valid.
+
+On complete decode steps the NPU first applies the path probability threshold,
+then removes or restores prefix nodes to fit the total. Consequently a node
+below the threshold can be restored and one above it can be removed. Actual
+per-request boundaries remain on device. This mode changes the verification
+policy and preserves the scheduler's original state reservation.
 
 ```json
 {

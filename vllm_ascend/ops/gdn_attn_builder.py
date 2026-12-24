@@ -584,7 +584,9 @@ class AscendGDNAttentionMetadataBuilder(GDNAttentionMetadataBuilder):
         self.spec_tree_slots = slots
         # Capture has no live tree metadata. Select the same kernel at capture and replay.
         tree_config = get_tree_spec_config(self.vllm_config)
-        self._global_tree_conv = tree_config is not None and tree_config.ragged_graph_mode == "global"
+        self._global_tree_conv = tree_config is not None and (
+            tree_config.ragged_graph_mode == "global" or getattr(tree_config, "device_graph_sizes", None) is not None
+        )
         self.spec_init_state_indices = torch.empty(
             (self.decode_cudagraph_max_bs, slots), dtype=torch.int32, device=device
         )
@@ -703,7 +705,7 @@ class AscendGDNAttentionMetadataBuilder(GDNAttentionMetadataBuilder):
         if (
             self.use_full_cuda_graph
             and shared_gdn_tree is not None
-            and shared_gdn_tree.query_widths is not None
+            and shared_gdn_tree.exact_ragged_geometry is not None
         ):
             if self.spec_verify_plan_buffers is None:
                 raise RuntimeError("FULL graph replay requires stable buffers for indexed GDN Tree verification.")
@@ -735,7 +737,7 @@ class AscendGDNAttentionMetadataBuilder(GDNAttentionMetadataBuilder):
         """Fuse packing and graph-plan binding for one exact-ragged GDN group."""
         if (
             not self.use_full_cuda_graph
-            or shared_gdn_tree.query_widths is None
+            or shared_gdn_tree.exact_ragged_geometry is None
             or state_indices.shape[1] <= 16
         ):
             return None
@@ -1527,10 +1529,26 @@ class AscendGDNAttentionMetadataBuilder(GDNAttentionMetadataBuilder):
                 # than the tree width, see _build_tree_init_state_indices.
                 spec_row_widths = query_lens_cpu[spec_sequence_masks_cpu]
                 if shared_gdn_tree is not None:
+                    padded_device_tree = (
+                        shared_gdn_tree.device_total is not None
+                        and shared_gdn_tree.global_limit is not None
+                        and pad_spec_decode
+                        and 0 < num_spec_decodes == num_actual_reqs < graph_request_count
+                        and graph_request_count <= shared_gdn_tree.global_limit
+                        and total_tokens <= num_spec_decodes * self.spec_tree_slots
+                    )
                     # Packed rows already have token-major order. Uniform gears
                     # keep their scalar contract; exact ragged steps compare the
                     # complete host-side width vector without a device sync.
-                    if shared_gdn_tree.query_widths is None:
+                    if shared_gdn_tree.device_total is not None:
+                        # Host widths are a scheduler partition only. All selected
+                        # rows use the same device QSL as the packed FA3 kernel.
+                        widths_match = (
+                            shared_gdn_tree.device_total == total_tokens
+                            and shared_gdn_tree.exact_ragged_geometry is not None
+                            and (num_spec_decodes == graph_request_count or padded_device_tree)
+                        )
+                    elif shared_gdn_tree.query_widths is None:
                         widths_match = (
                             1 <= shared_gdn_tree.width <= shared_gdn_tree.slots
                             and (spec_row_widths.numpy() == shared_gdn_tree.width).all()
@@ -1541,16 +1559,24 @@ class AscendGDNAttentionMetadataBuilder(GDNAttentionMetadataBuilder):
                         self.spec_tree_slots != shared_gdn_tree.slots
                         or self.spec_conv_width != shared_gdn_tree.conv_width
                         or graph_request_count != shared_gdn_tree.rows
-                        or num_spec_decodes != shared_gdn_tree.rows
+                        or (num_spec_decodes != shared_gdn_tree.rows and not padded_device_tree)
                         or num_prefills != 0
                         or num_decodes != 0
                         or not widths_match
                     ):
                         raise ValueError("shared GDN tree metadata requires complete speculative tree rows")
+                    if padded_device_tree:
+                        # The state table was selected over R real requests.
+                        # Restore the captured B-row shape before binding the
+                        # shared topology. Repeated QSL offsets mask B-R rows.
+                        inactive = spec_state_indices_tensor.new_full(
+                            (graph_request_count - num_spec_decodes, self.spec_tree_slots), NULL_BLOCK_ID
+                        )
+                        spec_state_indices_tensor = torch.cat((spec_state_indices_tensor, inactive), dim=0)
                     spec_init_state_indices = shared_gdn_tree.bind_init_state_indices(spec_state_indices_tensor)
                     spec_conv_window_rows = shared_gdn_tree.conv_window_rows
                     spec_conv_prefix_src = shared_gdn_tree.conv_prefix_src
-                    if shared_gdn_tree.query_widths is not None and spec_init_state_indices is not None:
+                    if shared_gdn_tree.exact_ragged_geometry is not None and spec_init_state_indices is not None:
                         # Exact ragged uses the same packed state tables for
                         # convolution and indexed verification. Pack exactly
                         # once, here at the common metadata boundary.
@@ -1566,6 +1592,11 @@ class AscendGDNAttentionMetadataBuilder(GDNAttentionMetadataBuilder):
                             spec_init_state_indices = shared_gdn_tree.pack_rows_to_tokens(
                                 spec_init_state_indices
                             )
+                        if padded_device_tree:
+                            # S <= R * slots. The stable-buffer step below
+                            # restores the unused rows without dropping a token.
+                            spec_state_indices_tensor = spec_state_indices_tensor[:num_spec_decodes]
+                            spec_init_state_indices = spec_init_state_indices[:num_spec_decodes]
                 else:
                     spec_init_state_indices = self._build_tree_init_state_indices(
                         spec_state_indices_tensor,
@@ -2048,7 +2079,7 @@ class AscendGDNHostMetadataBuilder(AscendGDNAttentionMetadataBuilder):
         # Only uniform trees have the single-width layout required by this
         # cache. Ragged trees must take the packed builder below; asking for
         # tree.width here is invalid and uniform qsl/draft checks do not apply.
-        if tree.query_widths is not None:
+        if tree.exact_ragged_geometry is not None:
             return False
         # The producer supplies shared topology only for complete uniform FULL
         # decode. Other users of build(), including capture, may call it directly.

@@ -351,6 +351,7 @@ class AscendTreeMambaHybridModelState(AscendMambaHybridModelState):
         # A packed graph may fill its capacity with equal short rows. Its
         # kernels still address rows at qsl[r], not at r * tree_slots.
         desc = getattr(input_batch, "tree_target_graph_desc", None)
+        device_widths = getattr(input_batch, "tree_device_widths", False)
         packed_short_rows = (
             root_only_tree
             and num_reqs > 1
@@ -363,12 +364,18 @@ class AscendTreeMambaHybridModelState(AscendMambaHybridModelState):
         # sampling, masks, and state commit still see the live R requests.
         row_limit = global_limit if global_limit is not None else MAX_RAGGED_ROWS
         cross = (
-            root_only_tree and not for_capture and not input_batch.is_dummy
-            and cudagraph_mode == CUDAGraphMode.FULL and 0 < real_reqs < num_reqs <= row_limit
+            root_only_tree
+            and not for_capture
+            and not input_batch.is_dummy
+            and cudagraph_mode == CUDAGraphMode.FULL
+            and 0 < real_reqs < num_reqs <= row_limit
             and not self.vllm_config.scheduler_config.async_scheduling
-            and desc is not None and desc.uniform_token_count is None
-            and desc.max_query_len == tree_slots == 65
-            and not is_prefilling_np.any() and input_batch.tree_num_nodes is not None
+            and desc is not None
+            and desc.uniform_token_count is None
+            and desc.max_query_len == tree_slots
+            and (tree_slots == 65 or (device_widths and tree_slots == 33 and global_limit is not None))
+            and not is_prefilling_np.any()
+            and input_batch.tree_num_nodes is not None
             and input_batch.tree_depths is not None
             and np.all(input_batch.query_start_loc_np[real_reqs:] == input_batch.num_tokens)
         )
@@ -378,7 +385,48 @@ class AscendTreeMambaHybridModelState(AscendMambaHybridModelState):
             cross = ragged_slots_match(real_reqs, num_reqs, global_limit=global_limit)
         # Uniform real-only FULL batches already have token-major Tree rows.
         # Keep mixed, truncated and padded batches on the generic metadata path.
-        if (
+        if device_widths:
+            # The evenly split CPU batch carries shape and phase only. The NPU
+            # chooses request boundaries even if all rows happen to be full.
+            from vllm_ascend.worker.v2.spec_decode.tree.ragged_replay import build_ragged_metadata
+
+            if not (
+                root_only_tree
+                and not for_capture
+                and not input_batch.is_dummy
+                and cudagraph_mode == CUDAGraphMode.FULL
+                and desc is not None
+                and desc.uniform_token_count is None
+                and desc.max_query_len == tree_slots == 33
+                and not self.vllm_config.scheduler_config.async_scheduling
+                and (real_reqs == num_reqs > 0 or cross)
+                and input_batch.num_tokens == num_tokens
+                and input_batch.query_start_loc_np.shape == (num_reqs + 1,)
+                and num_decode_draft_tokens_cpu is not None
+                and (draft_counts[:real_reqs] > 0).all()
+                and (draft_counts[real_reqs:] < 0).all()
+                and input_batch.tree_visibility is not None
+                and input_batch.seq_lens_cpu_upper_bound is not None
+            ):
+                raise RuntimeError("Device boundaries require complete live Packed FULL tree rows.")
+            if cross:
+                # TreeConv's history base is fixed at capture for B rows.
+                # Repeated device offsets make the trailing B-R rows inactive.
+                for name in ("tree_parents", "tree_num_nodes", "tree_depths"):
+                    value = getattr(model_specific_metadata, name)
+                    setattr(model_specific_metadata, name, _pad_batch_rows(value, num_reqs))
+            self._prepare_shared_gdn_tree(
+                model_specific_metadata,
+                attn_groups,
+                tuple(input_batch.req_ids[:real_reqs]),
+                device_query_start_loc=input_batch.query_start_loc[: num_reqs + 1],
+                device_total=num_tokens,
+                global_limit=global_limit,
+            )
+            if model_specific_metadata.shared_gdn_tree is None:
+                raise RuntimeError("Device-allocated tree is missing shared GDN metadata.")
+            build = build_ragged_metadata
+        elif (
             not for_capture
             and not input_batch.is_dummy
             and cudagraph_mode == CUDAGraphMode.FULL
@@ -454,7 +502,7 @@ class AscendTreeMambaHybridModelState(AscendMambaHybridModelState):
                         build = build_ragged_metadata
         # Varlen graphs capture evenly split dummy rows (possibly one token
         # each), but must allow the descriptor's full K+1 replay query bound.
-        max_query_len = getattr(input_batch, "max_query_len", None)
+        max_query_len = tree_slots if device_widths else getattr(input_batch, "max_query_len", None)
         if max_query_len is None:
             max_query_len = input_batch.num_scheduled_tokens.max().item()
         # Validate the shared row once. Only groups with a warm descriptor for
@@ -464,6 +512,7 @@ class AscendTreeMambaHybridModelState(AscendMambaHybridModelState):
         if (
             refresh_builders
             and tree is not None
+            and tree.device_total is None
             and tree.request_id is not None
             and num_tokens == num_input_tokens == max_query_len == tree.width
             and input_batch.query_start_loc_np.shape == (2,)
@@ -482,9 +531,13 @@ class AscendTreeMambaHybridModelState(AscendMambaHybridModelState):
         # Between the shared tree tables and the group loop: lets a
         # preparation that runs ahead of the admitted width stop early when
         # the width turned out differently (no-op otherwise).
+        def mark_device_allocation(index, common):
+            common.tree_device_widths = True
+
         speculative_checkpoint()
         metadata = build(
             refresh_tree_group=refresh_group,
+            common_metadata_callback=mark_device_allocation if device_widths else None,
             attn_groups=attn_groups,
             num_reqs=num_reqs,
             num_actual_reqs=input_batch.num_reqs,
@@ -501,8 +554,9 @@ class AscendTreeMambaHybridModelState(AscendMambaHybridModelState):
             kv_cache_config=kv_cache_config,
             dcp_local_seq_lens=input_batch.dcp_local_seq_lens,
             parallel_config=self.vllm_config.parallel_config,
-            seq_lens_np=input_batch.seq_lens_np,
-            seq_lens_host_exact=input_batch.seq_lens_host_exact,
+            seq_lens_np=None if device_widths else input_batch.seq_lens_np,
+            seq_lens_cpu_upper_bound=input_batch.seq_lens_cpu_upper_bound if device_widths else None,
+            seq_lens_host_exact=False if device_widths else input_batch.seq_lens_host_exact,
             positions=input_batch.positions,
             attn_state=input_batch.attn_state,
             model_specific_attn_metadata=model_specific_metadata,
@@ -646,6 +700,8 @@ class AscendTreeMambaHybridModelState(AscendMambaHybridModelState):
         *,
         query_width: int | None = None,
         query_widths: tuple[int, ...] | None = None,
+        device_query_start_loc: torch.Tensor | None = None,
+        device_total: int | None = None,
         global_limit: int | None = None,
     ) -> None:
         """Create the shared draft-tree geometry before the layer loop.
@@ -711,6 +767,8 @@ class AscendTreeMambaHybridModelState(AscendMambaHybridModelState):
             # The tables keep the full capacity; the gear graph reads ``query_width`` rows.
             query_width=query_width,
             query_widths=query_widths,
+            device_query_start_loc=device_query_start_loc,
+            device_total=device_total,
             geometry_cache=geometry_cache,
             global_limit=global_limit,
         )

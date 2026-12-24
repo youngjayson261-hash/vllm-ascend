@@ -49,9 +49,11 @@ def enabled(tree) -> bool:
         tree is not None
         and tree.ragged_verify
         and tree.tau > 0
-        and tree.budget == 64
         and tree.verify_attention_backend == "fa3"
-        and tree.ragged_graph_mode != "exact"
+        and (
+            (tree.budget == 64 and tree.ragged_graph_mode != "exact")
+            or (tree.budget == 32 and getattr(tree, "device_graph_sizes", None) is not None)
+        )
     )
 
 
@@ -63,7 +65,10 @@ def target_norms(manager, tree, descs, *, plain):
     sizes = {
         d.num_tokens
         for d in descs
-        if d.uniform_token_count is None and d.max_query_len == _REF_ROWS and d.num_tokens <= _SMALL_MAX
+        if d.uniform_token_count is None
+        and d.max_query_len == tree.budget + 1
+        and (tree.budget != 32 or d.num_tokens > 33)
+        and d.num_tokens <= _SMALL_MAX
     }
     if not sizes:
         yield
