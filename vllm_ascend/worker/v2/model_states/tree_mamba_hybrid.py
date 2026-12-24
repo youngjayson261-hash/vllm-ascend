@@ -43,6 +43,28 @@ if TYPE_CHECKING:
     from vllm_ascend.worker.v2.spec_decode.tree.shared_metadata import SharedGDNTreeMetadata
 
 
+def _copy_active_tree_rows(cache, name, source, live, rows, capacity, pad):
+    """Persistent, ordered-stream workspace. Only the active prefix can be dirty."""
+    if not (0 < live <= rows <= capacity and source.shape[0] >= live):
+        raise ValueError("Invalid active prefix for padded GDN inputs")
+    entry = cache.get(name)
+    shape = (capacity, *source.shape[1:])
+    if entry is None:
+        target = torch.full(shape, pad, device=source.device, dtype=source.dtype)
+        previous = 0
+    else:
+        target, previous = entry
+        if target.shape != shape or target.dtype != source.dtype or target.device != source.device:
+            raise RuntimeError("GDN workspace shape, dtype or device changed")
+    target[:live].copy_(source[:live], non_blocking=True)
+    if previous > live:
+        # Clear all removed rows even when B shrinks. A later, larger B must
+        # never resurrect old pages or tree edges.
+        target[live:previous].fill_(pad)
+    cache[name] = (target, live)
+    return target[:rows]
+
+
 def _pad_batch_rows(table: torch.Tensor, num_reqs: int) -> torch.Tensor:
     """Extend a per-request draft-tree table to the padded batch size.
 
@@ -161,6 +183,7 @@ class AscendTreeMambaHybridModelState(AscendMambaHybridModelState):
         self._tree_slots = slots
         self._gdn_tree_graph_groups = None
         self._gdn_tree_graph_pools: dict = {}
+        self._tree_row_buffers: dict = {}
 
     def custom_sampler(self, sampler):
         from vllm_ascend.worker.v2.spec_decode.tree.rejection_sampler import TreeRejectionSampler
@@ -385,6 +408,7 @@ class AscendTreeMambaHybridModelState(AscendMambaHybridModelState):
             cross = ragged_slots_match(real_reqs, num_reqs, global_limit=global_limit)
         # Uniform real-only FULL batches already have token-major Tree rows.
         # Keep mixed, truncated and padded batches on the generic metadata path.
+        tree_workspace = None
         if device_widths:
             # The evenly split CPU batch carries shape and phase only. The NPU
             # chooses request boundaries even if all rows happen to be full.
@@ -409,12 +433,36 @@ class AscendTreeMambaHybridModelState(AscendMambaHybridModelState):
                 and input_batch.seq_lens_cpu_upper_bound is not None
             ):
                 raise RuntimeError("Device boundaries require complete live Packed FULL tree rows.")
+            static = global_limit is not None and tree_slots == 33
             if cross:
                 # TreeConv's history base is fixed at capture for B rows.
                 # Repeated device offsets make the trailing B-R rows inactive.
                 for name in ("tree_parents", "tree_num_nodes", "tree_depths"):
                     value = getattr(model_specific_metadata, name)
-                    setattr(model_specific_metadata, name, _pad_batch_rows(value, num_reqs))
+                    if static:
+                        value = _copy_active_tree_rows(
+                            self._tree_row_buffers, name, value, real_reqs, num_reqs, global_limit, 0
+                        )
+                    else:
+                        value = _pad_batch_rows(value, num_reqs)
+                    setattr(model_specific_metadata, name, value)
+            # Equal rows already prove an identity request selection.
+            if static and (cross or real_reqs == num_reqs):
+                # One mask and token range for all groups. Only the source
+                # views are shared. Each builder keeps its capture addresses.
+                if "order" not in self._tree_row_buffers:
+                    order = torch.arange(
+                        global_limit * tree_slots, dtype=torch.int32, device=input_batch.query_start_loc.device
+                    )
+                    self._tree_row_buffers["order"] = order
+                    self._tree_row_buffers["mask"] = order[: 2 * global_limit] < global_limit
+                start = global_limit - real_reqs
+                tree_workspace = (
+                    input_batch.query_start_loc[: num_reqs + 1],
+                    num_accepted_tokens,  # padded with one, exactly as in the stock metadata
+                    self._tree_row_buffers["mask"][start : start + num_reqs],
+                    self._tree_row_buffers["order"][:num_tokens],
+                )
             self._prepare_shared_gdn_tree(
                 model_specific_metadata,
                 attn_groups,
@@ -533,6 +581,10 @@ class AscendTreeMambaHybridModelState(AscendMambaHybridModelState):
         # the width turned out differently (no-op otherwise).
         def mark_device_allocation(index, common):
             common.tree_device_widths = True
+            if tree_workspace is not None:
+                # One dictionary per KV group per step. Different page tables
+                # and incompatible specs never share physical state indices.
+                common._tree_group_workspace = (tree_workspace, {})
 
         speculative_checkpoint()
         metadata = build(

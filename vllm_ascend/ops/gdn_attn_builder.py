@@ -505,6 +505,7 @@ class AscendGDNAttentionMetadataBuilder(GDNAttentionMetadataBuilder):
         # ``None`` means the linear MTP chain (default).
         self.spec_tree_slots: int | None = None
         self._global_tree_conv = False
+        self._tree_page_buffers: dict = {}
         self.spec_init_state_indices: torch.Tensor | None = None
         self.spec_conv_width: int | None = None
         self.spec_conv_window_rows: torch.Tensor | None = None
@@ -810,6 +811,114 @@ class AscendGDNAttentionMetadataBuilder(GDNAttentionMetadataBuilder):
             torch.index_select(tree_num_nodes, 0, spec_sequence_indices),
         )
         return _pack_tree_rows_to_tokens(init_state_indices, spec_query_lens_cpu, slots)
+
+    def _build_static_tree_metadata(self, common, tree, live, shared, group_cache):
+        """Global device Packed FULL only. Capture and Uniform never enter."""
+        from vllm_ascend.worker.v2.model_states.tree_mamba_hybrid import _copy_active_tree_rows
+
+        starts, accepted, mask, order = shared
+        b, s, slots = tree.rows, tree.device_total, tree.slots
+        geometry = tree.exact_ragged_geometry
+        if not (
+            self.use_full_cuda_graph
+            and self.use_spec_decode
+            and not self.vllm_config.scheduler_config.async_scheduling
+            and 0 < live <= b == common.num_reqs <= tree.global_limit
+            and self.spec_tree_slots == slots == 33
+            and self.spec_conv_width == tree.conv_width
+            and geometry is not None
+            and (geometry.rows, geometry.slots) == (b, slots)
+            and s == common.num_actual_tokens
+            and 2 * live <= s <= live * slots
+            and self._can_pad_spec_decode(b, s)
+            and accepted.shape == mask.shape == (b,)
+            and starts.shape == (b + 1,)
+            and order.shape == (s,)
+            and self.spec_init_state_indices is not None
+        ):
+            raise RuntimeError("Invalid padded global device tree")
+
+        # The device-width route proved all R active rows are speculative,
+        # in original order. Keep the private raw workspace disjoint from the
+        # packed output, which is rewritten by the graph page binding kernel.
+        mode = self.vllm_config.cache_config.mamba_cache_mode
+        key = (id(self.kv_cache_spec), mode, id(tree))
+        if key not in group_cache:
+            # Never rebuild unpadded metadata when no request slots are inactive.
+            m = common if live == b else common.unpadded(s, live)
+            block = m.block_table_tensor
+            if mode != "none":
+                block = block[: m.seq_lens.shape[0]]
+            block = mamba_get_block_table_tensor(block, m.seq_lens, self.kv_cache_spec, mode)
+            if block.ndim != 2 or block.shape[1] < slots or block.dtype != torch.int32:
+                raise RuntimeError("GDN state indices must contain every reserved page")
+            raw = _copy_active_tree_rows(
+                self._tree_page_buffers, "state", block[:, :slots], live, b, tree.global_limit, NULL_BLOCK_ID
+            )
+            group_cache[key] = (raw, tree.bind_init_state_indices(raw))
+        raw, raw_init = group_cache[key]
+        fused = self._pack_exact_ragged_full_pages(tree, raw, raw_init)
+        state = self.spec_state_indices_tensor[:b]
+        init = self.spec_init_state_indices[:b]
+        if fused is None:
+            state.copy_(tree.pack_rows_to_tokens(raw), non_blocking=True)
+            init.copy_(tree.pack_rows_to_tokens(raw_init), non_blocking=True)
+        # Packed state and init are zero outside [0, S) in the fused kernel.
+        # Keep the generic graph suffix contract even for other sentinel IDs.
+        if live < b and (fused is None or self._SPEC_GRAPH_PAD_SLOT_ID != 0):
+            state[live:].fill_(self._SPEC_GRAPH_PAD_SLOT_ID)
+        if live < b and (fused is None or NULL_BLOCK_ID != 0):
+            init[live:].fill_(NULL_BLOCK_ID)
+
+        # The runner already materialized padded device boundaries with
+        # repeated S offsets. No host width readback or per-group suffix fill.
+        self.spec_query_start_loc[: b + 1].copy_(starts, non_blocking=True)
+        self.num_accepted_tokens[:b].copy_(accepted, non_blocking=True)
+        self.spec_sequence_masks[:b].copy_(mask, non_blocking=True)
+        self.spec_token_indx[:s].copy_(order, non_blocking=True)
+        lengths = None
+        if self.spec_actual_seq_lengths is not None:
+            lengths = self.spec_actual_seq_lengths[: b + 1]
+            lengths.copy_(geometry.actual_seq_lengths, non_blocking=True)
+        windows = self.spec_conv_window_rows[: b * slots]
+        prefix = self.spec_conv_prefix_src[:b]
+        windows.copy_(tree.conv_window_rows, non_blocking=True)
+        prefix.copy_(tree.conv_prefix_src, non_blocking=True)
+        metadata = GDNAttentionMetadata(
+            num_prefills=0,
+            num_prefill_tokens=0,
+            num_decodes=0,
+            num_decode_tokens=0,
+            num_spec_decodes=live,
+            num_spec_decode_tokens=s,
+            num_actual_tokens=s,
+            has_initial_state=None,
+            chunk_indices=None,
+            chunk_offsets=None,
+            prefill_query_start_loc=None,
+            prefill_state_indices=None,
+            prefill_has_initial_state=None,
+            spec_query_start_loc=self.spec_query_start_loc[: b + 1],
+            non_spec_query_start_loc=None,
+            spec_state_indices_tensor=state,
+            non_spec_state_indices_tensor=None,
+            spec_sequence_masks=self.spec_sequence_masks[:b],
+            spec_token_indx=self.spec_token_indx[:s],
+            non_spec_token_indx=self.non_spec_token_indx[:0],
+            num_accepted_tokens=self.num_accepted_tokens[:b],
+            checkpoint=None,
+        )
+        self._attach_non_spec_prefill_metadata(metadata, None, None)
+        self._attach_spec_decode_metadata(
+            metadata,
+            actual_seq_lengths=lengths,
+            init_state_indices=init,
+            conv_window_rows=windows,
+            conv_prefix_src=prefix,
+            shared_gdn_tree=tree,
+        )
+        self._attach_non_spec_decode_metadata(metadata, None)
+        return self._finalize_metadata(metadata)
 
     def _select_spec_state_indices(
         self,
@@ -1271,6 +1380,9 @@ class AscendGDNAttentionMetadataBuilder(GDNAttentionMetadataBuilder):
         prev_num_sampled: torch.Tensor | None = None,
         shared_gdn_tree: "SharedGDNTreeMetadata | None" = None,
     ) -> GDNAttentionMetadata:
+        workspace = getattr(common_attn_metadata, "_tree_group_workspace", None)
+        if workspace is not None and shared_gdn_tree is not None:
+            return self._build_static_tree_metadata(common_attn_metadata, shared_gdn_tree, num_actual_reqs, *workspace)
         runtime_batch = num_actual_reqs is not None
         # Normalize FIA's full-width dummy queries before slicing requests:
         # its common token count may still include those inactive rows.

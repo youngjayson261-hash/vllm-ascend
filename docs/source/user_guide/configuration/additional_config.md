@@ -474,6 +474,11 @@ dispatches 40 rows even if the client concurrency is four. For R active
 requests the total must be between 2R and 33R. Each request gets a root and
 at least one physical draft slot, which remains masked when no draft is valid.
 
+Global device allocation also reuses GDN state-index buffers when all request
+slots are active and when the graph includes empty slots. Each step shares the
+input page mapping only within the same KV group. Graph outputs keep their
+own capture addresses. This leaves the per-request state reservation unchanged.
+
 On complete decode steps the NPU first applies the path probability threshold,
 then removes or restores prefix nodes to fit the total. Consequently a node
 below the threshold can be restored and one above it can be removed. Actual
