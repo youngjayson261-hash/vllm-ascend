@@ -346,7 +346,13 @@ def prepare_dflash_inputs_triton(
     num_reqs = input_batch.num_reqs if num_reqs_override is None else num_reqs_override
     assert 0 < num_reqs <= input_batch.num_reqs
 
-    max_target_query_len = int(input_batch.num_scheduled_tokens[:num_reqs].max())
+    if getattr(input_batch, "tree_device_widths", False):
+        # The host partition only describes the packed total. Use the
+        # unpruned tree capacity plus the root to cover every device row,
+        # including rejected rows that must be reset to PAD_SLOT_ID.
+        max_target_query_len = input_batch.tree_parents.shape[1] + 1
+    else:
+        max_target_query_len = int(input_batch.num_scheduled_tokens[:num_reqs].max())
 
     init_device_properties_triton()
     vectorcore_count = get_vectorcore_num()

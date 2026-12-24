@@ -40,7 +40,12 @@
       `num_query_per_req = num_speculative_steps + 1`,
       and sample row `s` maps to query offset `s + 1`.
 - **Algorithm flow**:
-  1. Read `input_batch.num_reqs` and the maximum scheduled context length.
+  1. Read `input_batch.num_reqs` and bound each request's context length.
+     For device-assigned tree widths, the host only knows the packed total.
+     Use `tree_parents.shape[1] + 1` (draft capacity plus root) for launch
+     coverage. Device `query_start_loc` still determines each actual span,
+     including rejected rows that must be cleared. Other batches use the
+     maximum scheduled context length.
   2. Read the Ascend VectorCore count and choose `workers_per_req` as the maximum of:
      - the target VectorCore parallelism per request;
      - the minimum workers needed to keep Context work within 256 elements per worker;
@@ -104,7 +109,7 @@
 - `input_batch.query_start_loc` contains at least `num_reqs + 1` int32 entries, is non-decreasing, and delimits the flattened `input_batch.positions` tensor.
 - `input_batch.positions` is int64. Every position used for KV lookup must resolve to a valid logical block; the implementation clamps the logical block index to `block_table_stride - 1`.
 - `input_batch.idx_mapping` contains at least `num_reqs` request-state indices, and each active value must index a valid entry in the persistent request-state buffers.
-- `input_batch.num_scheduled_tokens` contains one host-side scheduled-token count per request. Its maximum is used by the launcher to select Context parallelism and `BLOCK_SIZE`.
+- `input_batch.num_scheduled_tokens` contains one host-side count per request. Its maximum bounds Context work unless `tree_device_widths` is set. In that case the counts are placeholders and `tree_parents` must have one column per draft slot, excluding the root.
 - `num_sampled` and `num_rejected` are int32 and contain at least `num_reqs` entries. The upstream DFlash path supplies `0 <= num_rejected[req] < ctx_len[req]`; when `num_sampled[req] == 0` during chunked prefill, `num_rejected[req] == 0`.
 - `last_sampled`, `next_prefill_tokens`, `input_temperature`, and `input_seeds` contain at least `max_num_reqs` request-state entries.
 - `block_table` is int32 with shape `[max_num_reqs, max_num_blocks]`; `block_size > 0`, `kv_cache_block_size > 0`, and `kv_cache_block_size % block_size == 0`. One physical KV block may span multiple attention kernel block-table entries (for example, 384 versus 128).

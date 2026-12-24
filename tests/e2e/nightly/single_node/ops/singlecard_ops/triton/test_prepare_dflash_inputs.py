@@ -16,6 +16,24 @@ from vllm_ascend.worker.v2.spec_decode.dflash.speculator import prepare_dflash_i
 
 ACCURACY_CASES = [
     {
+        # The host sees eight rows per request. The widest device span needs
+        # all 33 rows covered, including the rejected suffix after row 15.
+        "name": "device_tree_widths_r32_s256",
+        "tree_budget": 32,
+        "req_lens": [33, 9, 6, 5, 4, 3, 2, 2] * 4,
+        "num_rejected": [18, 0, 0, 0, 0, 0, 0, 0] * 4,
+        "num_sampled": [15, 9, 6, 5, 4, 3, 2, 2] * 4,
+        "position_starts": [120] * 32,
+        "idx_mapping": list(range(32)),
+        "max_num_reqs": 52,
+        "max_num_tokens": 1024,
+        "max_model_len": 4096,
+        "block_size": 64,
+        "num_query_per_req": 16,
+        "num_speculative_steps": 15,
+        "parallel_drafting_token_id": 151669,
+    },
+    {
         "name": "business_b8_t1626",
         "req_lens": [192, 197, 201, 205, 209, 211, 215, 196],
         "position_starts": [0, 256, 512, 768, 1024, 1280, 1536, 1792],
@@ -338,6 +356,13 @@ def _build_inputs(case, device):
         query_start_loc=torch.tensor(query_start_loc, dtype=torch.int32, device=device),
         idx_mapping=idx_mapping,
     )
+
+    if "tree_budget" in case:
+        host_width, remainder = divmod(sum(req_lens), num_reqs)
+        assert remainder == 0
+        input_batch.num_scheduled_tokens.fill(host_width)
+        input_batch.tree_device_widths = True
+        input_batch.tree_parents = torch.empty((num_reqs, case["tree_budget"]), dtype=torch.int32, device=device)
 
     num_sampled_values = case.get("num_sampled", [1] * num_reqs)
     num_rejected_values = case.get("num_rejected", [0] * num_reqs)
