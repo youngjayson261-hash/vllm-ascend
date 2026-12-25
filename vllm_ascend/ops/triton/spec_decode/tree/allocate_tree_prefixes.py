@@ -143,9 +143,17 @@ def _balance_threshold_kernel(
 
 
 @triton.jit(do_not_specialize=["rows"])
-def _device_boundaries_kernel(width_ptr, cu_ptr, rows, BLOCK: tl.constexpr):
+def _device_boundaries_kernel(width_ptr, cu_ptr, rows, BLOCK: tl.constexpr, TILE: tl.constexpr):
     row = tl.arange(0, BLOCK)
     width = tl.load(width_ptr + row, mask=row < rows, other=0)
-    end = tl.sum(tl.where(row[None, :] <= row[:, None], width[None, :], 0), axis=1)
-    tl.store(cu_ptr, 0)
-    tl.store(cu_ptr + 1 + row, end, mask=row < rows)
+    # Each tile writes disjoint offsets, but includes all earlier requests in its prefix.
+    if BLOCK == TILE:
+        out = row
+        tl.store(cu_ptr, 0)
+    else:
+        tile = tl.program_id(0)
+        out = tile * TILE + tl.arange(0, TILE)
+        if tile == 0:
+            tl.store(cu_ptr, 0)
+    end = tl.sum(tl.where(row[None, :] <= out[:, None], width[None, :], 0), axis=1)
+    tl.store(cu_ptr + 1 + out, end, mask=out < rows)

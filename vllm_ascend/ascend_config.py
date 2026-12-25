@@ -42,6 +42,7 @@ if TYPE_CHECKING:
 
 _KVPP_SUPPORTED_CONNECTORS = ("MooncakeConnectorV2", "MooncakePushConnector", "AscendStoreConnector")
 _MEGA_MOE_SUPPORTED = None
+MAX_DEVICE_TREE_REQUESTS = 128
 
 
 def is_mega_moe_supported() -> bool:
@@ -583,8 +584,8 @@ class TreeSpecConfig:
                 raise ValueError("Device tree allocation requires FULL capture and replay")
             if len(self.device_graph_sizes) != vllm_config.scheduler_config.max_num_seqs:
                 raise ValueError("Provide one device capacity per request count")
-            if not 1 <= len(self.device_graph_sizes) <= 32:
-                raise ValueError("Device allocation supports 1..32 requests")
+            if not 1 <= len(self.device_graph_sizes) <= MAX_DEVICE_TREE_REQUESTS:
+                raise ValueError(f"Device allocation supports 1..{MAX_DEVICE_TREE_REQUESTS} requests")
             if self.device_graph_options is not None and len(self.device_graph_options) != len(self.device_graph_sizes):
                 raise ValueError("Provide a calibration row for every request count")
             if self.ragged_graph_mode == "global":

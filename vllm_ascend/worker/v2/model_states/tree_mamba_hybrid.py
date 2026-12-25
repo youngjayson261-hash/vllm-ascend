@@ -293,10 +293,10 @@ class AscendTreeMambaHybridModelState(AscendMambaHybridModelState):
                 and input_batch.num_tokens_after_padding == width
                 and (input_batch.num_reqs == 0 or (input_batch.num_reqs == 1 and input_batch.num_tokens == width))
             )
-            if full_row and tree_slots == 65:
-                # Capture can have a full dummy row even when the same graph
-                # will replay fewer tokens. Keep separate packed/plan pages
-                # for both calls. A real full row still uses query_width.
+            if full_row:
+                # A Ragged capture can have a full dummy row even when replay
+                # is short. Packed and verify-plan pages use different padding
+                # sentinels, so keep them disjoint at every Ragged budget.
                 from vllm_ascend.ascend_config import get_tree_spec_config
 
                 tree_config = get_tree_spec_config(self.vllm_config)

@@ -176,6 +176,20 @@ def ragged_slots_match(real: int, slots: int | None, *, global_limit: int | None
     )
 
 
+def check_short_device_decode(
+    desc: Any, real: int, tokens: int, *, packed_full: bool, global_limit: int | None
+) -> None:
+    """A truncated decode keeps its original rows, even if it bypassed compaction."""
+    if (
+        not packed_full
+        or tokens > desc.num_tokens
+        or not ragged_slots_match(real, desc.num_reqs, global_limit=global_limit)
+        or (global_limit is None and desc.num_reqs != real)
+        or (global_limit is not None and desc.num_reqs != global_ragged_slots(desc.num_tokens, global_limit))
+    ):
+        raise RuntimeError(f"Short device decode requires a matching Packed FULL graph: {real=}, {tokens=}, {desc=}")
+
+
 def pad_ragged_offsets(qsl, real: int, slots: int, *, global_limit: int | None = None):
     """Leave the real token range unchanged. Extra rows own no query or KV."""
     if not ragged_slots_match(real, slots, global_limit=global_limit) or len(qsl) < slots + 1:

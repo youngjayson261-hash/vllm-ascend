@@ -12,7 +12,7 @@ import torch
 from vllm_ascend.worker.v2.spec_decode.tree.device_budget import DeviceTreeBudget
 
 BUDGET = 32
-MAX_REQUESTS = 32
+MAX_REQUESTS = 128
 
 
 def _reference(scores, nodes, caps, total, tau):
@@ -61,6 +61,16 @@ def _reference(scores, nodes, caps, total, tau):
         pytest.param(218, list(range(23)), None, None, 0.3, id="global-r23-trim"),
         pytest.param(64, [32] * 32, None, None, 0.3, id="min-capacity"),
         pytest.param(1056, [1] * 32, None, None, 0.3, id="max-capacity"),
+        pytest.param(304, [12] * 31, None, None, 0.3, id="r31-trim"),
+        pytest.param(304, [2] * 32, None, None, 0.3, id="r32-fill"),
+        pytest.param(320, [10] * 32 + [0], None, None, 0.3, id="r33-trim-empty-last"),
+        pytest.param(320, [8] * 32 + [31], None, None, 0.3, id="r33-exact"),
+        pytest.param(468, [0, 1, 2, 3] * 12, None, None, 0.3, id="r48-fill"),
+        pytest.param(512, [12, 1, 4, 20] * 13, [32, 0, 4, 32] * 13, None, 0.3, id="r52-short-tree"),
+        pytest.param(640, [9] * 64, None, None, 0.3, id="r64-exact"),
+        pytest.param(650, [1] * 65, None, None, 0.3, id="r65-third-tile"),
+        pytest.param(256, [32] * 128, None, None, 0.3, id="r128-min"),
+        pytest.param(4224, [0] * 128, [0] * 128, None, 0.3, id="r128-full-padding"),
     ],
 )
 def test_allocate_tree_prefixes(total, peaks, nodes, caps, tau):

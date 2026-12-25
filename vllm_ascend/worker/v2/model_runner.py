@@ -158,6 +158,7 @@ from vllm_ascend.worker.v2.spec_decode.tree.admitted_prerun import (
 )
 from vllm_ascend.worker.v2.spec_decode.tree.admitted_width import (
     AdmittedWidthStats,
+    check_short_device_decode,
     compact_device_batch,
     global_ragged_slots,
     narrow_scheduler_output,
@@ -1773,10 +1774,13 @@ class NPUModelRunner(GPUModelRunner):
             and not dummy_run
             and batch_state is not None
             and not batch_state.has_prefill
-            and getattr(scheduler_output, "_ascend_ragged_width", None) == uniform_token_count
+            and (
+                getattr(scheduler_output, "_ascend_ragged_width", None) == uniform_token_count
+                or getattr(self, "_tree_device_sizes", None) is not None
+            )
         ):
-            # The generic classifier cannot distinguish this step from uniform
-            # decode. Leave regular uniform, prefill and full-budget runs alone.
+            # Equal placeholder widths and equally truncated rows still need
+            # a variable-length graph. Ordinary Uniform runs stay unchanged.
             uniform_token_count = None
         if self._target_uses_flashmla and batch_state is not None:
             # The backend order must precede derived inputs and graph dispatch.
@@ -1835,6 +1839,18 @@ class NPUModelRunner(GPUModelRunner):
                 or self.adaptive_verification is not None
             ):
                 raise RuntimeError(f"Invalid device Packed FULL: {batch_desc}, {device_capacity=}, {real=}")
+        elif (
+            getattr(self, "_tree_device_sizes", None) is not None
+            and not batch_req_state.has_prefill
+            and not self.model_state.kvpp_is_dummy_run
+        ):
+            check_short_device_decode(
+                batch_desc,
+                len(batch_req_state.req_ids),
+                num_tokens,
+                packed_full=ragged_tree_graph,
+                global_limit=self._ragged_global_limit,
+            )
         if getattr(scheduler_output, "_ascend_ragged_packed", False) and not batch_req_state.has_prefill:
             real = len(scheduler_output.num_scheduled_tokens)
             limit = getattr(self, "_ragged_global_limit", None)
@@ -1942,6 +1958,7 @@ class NPUModelRunner(GPUModelRunner):
                 graph_num_reqs,
                 uniform_query_len=batch_desc.uniform_token_count,
                 ragged_tree_graph=ragged_tree_graph,
+                device_layout=device_capacity is not None,
             )
 
         query_start_loc = self.input_buffers.query_start_loc
@@ -2647,6 +2664,7 @@ class NPUModelRunner(GPUModelRunner):
         batch_desc_num_reqs: int | None = None,
         uniform_query_len: int | None = None,
         ragged_tree_graph: bool = False,
+        device_layout: bool = False,
     ) -> tuple[np.ndarray, int]:
         """
         This function is only designed to satisfied the constraint that when the layout is TND,
@@ -2660,7 +2678,9 @@ class NPUModelRunner(GPUModelRunner):
                 raise ValueError("Ragged FULL graph token capacity is smaller than the packed queries")
             if os.environ.get("VLLM_ASCEND_TREE_RAGGED_TRACE") == "1":
                 logger.info(
-                    "ragged FULL input: mode=%s R=%s T=%s S=%s qsl=%s",
+                    "device FULL input: mode=%s R=%s scheduled=%s S=%s qsl_placeholder=%s"
+                    if device_layout
+                    else "ragged FULL input: mode=%s R=%s T=%s S=%s qsl=%s",
                     cudagraph_runtime_mode,
                     num_reqs,
                     int(query_start_loc_np[num_reqs]),

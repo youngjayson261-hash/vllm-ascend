@@ -47,6 +47,7 @@ class AscendDFlash2TreeSpeculator(AscendDFlashSpeculator):
         self.tree_graph_stats = TreeGraphStats()
         self.tree_builder: DFlash2MegaTreeBuilder
         self._tree_finalized = True
+        self._require_full_decode = False
         self.tree_kv_compact = None
         self.tree_commit = None
         # Persistent so FULL replay can update hidden without re-entering Python.
@@ -184,6 +185,13 @@ class AscendDFlash2TreeSpeculator(AscendDFlashSpeculator):
                 "Tree speculation requires a fixed draft depth; dynamic speculative token counts are not supported."
             )
         self._draft_graph_used = False
+        self._require_full_decode = (
+            self.device_budget is not None
+            and not dummy_run
+            and not is_profile
+            and num_speculative_tokens != 0
+            and not input_batch.has_prefill
+        )
         acceptance = None if dummy_run else input_batch.tree_acceptance
         if acceptance is not None:
             tensors = [last_hidden_states]
@@ -274,15 +282,40 @@ class AscendDFlash2TreeSpeculator(AscendDFlashSpeculator):
         self.tree_graph_stats.set_workspace_bytes(
             "draft", "hidden", self.tree_graph_stats.tensor_bytes((self._draft_hidden_buf,))
         )
-        self._capture_tree_graphs()
+        sizes = self._draft_capture_num_reqs()
+        if self.device_budget is not None:
+            self._check_device_draft_graphs(sizes)
+            if self.tree_kv_compact is None:
+                raise RuntimeError("Device tree allocation requires FULL KV compaction")
+        self._capture_tree_graphs(sizes)
+        if self.device_budget is not None:
+            missing = set(sizes) - self._tree_graphs.keys()
+            if missing:
+                raise RuntimeError(f"FULL MegaTree capture failed for batches {sorted(missing)}")
         if self.tree_kv_compact is not None:
-            sizes = self._draft_capture_num_reqs()
             self.tree_kv_compact.capture(sizes)
             missing = set(sizes) - self.tree_kv_compact._graphs.keys()
             if missing:
                 raise RuntimeError(f"FULL DFlash2 tree KV compaction capture failed for batches {sorted(missing)}")
 
+    def _check_device_draft_graphs(self, sizes: list[int]) -> None:
+        # Match DFlash's DP=1 query dispatch. A padded FULL graph is valid
+        # here, but the subsequent tree and KV graphs must use the actual R.
+        manager = self.query_cudagraph_manager
+        qlen = self.num_query_per_req
+        missing = []
+        for r in sizes:
+            desc = manager.dispatch(r, r * qlen, qlen, 0)
+            if desc.cg_mode != CUDAGraphMode.FULL or desc not in manager.graphs:
+                missing.append(r)
+        if missing:
+            raise RuntimeError(f"Device tree allocation requires FULL DFlash draft graphs for batches {missing}")
+
     def _draft_capture_num_reqs(self) -> list[int]:
+        if self.device_budget is not None:
+            # The device table covers every R, even in exact mode with a
+            # sparse set of padded draft query graphs.
+            return list(range(1, self.max_num_reqs + 1))
         manager = self.query_cudagraph_manager
         if manager is None:
             return []
@@ -321,12 +354,9 @@ class AscendDFlash2TreeSpeculator(AscendDFlashSpeculator):
         if self.tau > 0 and getattr(self, "device_budget", None) is None:
             apply_confidence_prune(self.tree, tau=self.tau)
 
-    def _capture_tree_graphs(self) -> None:
+    def _capture_tree_graphs(self, sizes: list[int]) -> None:
         manager = self.query_cudagraph_manager
-        if manager is None or not manager.needs_capture():
-            return
-        sizes = self._draft_capture_num_reqs()
-        if not sizes:
+        if manager is None or not manager.needs_capture() or not sizes:
             return
         from vllm.platforms import current_platform
 
@@ -369,13 +399,15 @@ class AscendDFlash2TreeSpeculator(AscendDFlashSpeculator):
             return
 
         # Match the actual request count, independently of the padded batch
-        # used by the draft-forward graph. Uncaptured sizes use eager build.
+        # used by the draft-forward graph.
         graph = self._tree_graphs.get(num_reqs)
         self.tree_graph_stats.record_lookup("tree", graph is not None)
         if graph is not None:
             graph.replay()
             self.tree_graph_stats.record_replay("tree")
             self.tree = self._view_tree_layout(num_reqs)
+        elif self._require_full_decode:
+            raise RuntimeError(f"Missing FULL MegaTree graph for {num_reqs} requests")
         else:
             self._build_tree_from_draft_hidden_states(num_reqs)
         self._tree_finalized = True
@@ -389,6 +421,9 @@ class AscendDFlash2TreeSpeculator(AscendDFlashSpeculator):
         num_tokens_across_dp: torch.Tensor | None,
         cudagraph_runtime_mode: CUDAGraphMode = CUDAGraphMode.NONE,
     ) -> None:
+        # Upstream calls this hook only when draft dispatch missed FULL.
+        if self._require_full_decode:
+            raise RuntimeError(f"Missing FULL DFlash draft graph for {num_reqs} requests")
         self._run_draft_forward(
             num_reqs,
             num_tokens_padded,

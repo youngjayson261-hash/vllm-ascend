@@ -58,7 +58,7 @@ Both paths are relative to `vllm_ascend/`.
   in-range slot IDs and valid counts in `[0, 32]`. The first valid nodes
   must be in descending score order with each parent preceding its children.
   Keeping prefixes therefore preserves the ancestor chain.
-- `1 <= R <= M <= 32`, `1 <= caps[i] <= 32` and
+- `1 <= R <= M <= 128`, `1 <= caps[i] <= 32` and
   `2R <= S <= R + sum(caps)`. For more than two requests each cap must be 32.
   Only real rows participate. The runner repeats the final offset for any
   empty graph slots and retains the original scheduler state reservation.
@@ -67,9 +67,11 @@ Both paths are relative to `vllm_ascend/`.
   returned boundary tensors alias. `mask_batch` replaces gathered counts and
   clears both axes of inactive nodes in the gathered visibility tensor in
   place. Passing `counts=None` applies just the threshold to the gathered copy.
-- One or two rows use one specialized kernel per row count. For 3–32 rows a
-  scan, one balancing program per request and a prefix sum use a fixed block
-  of 32. Budget is constant. The runtime row count on the latter path, draft
+- One or two rows use one specialized kernel per row count. For 3–128 rows
+  the scan and prefix sum use a request block of 32, 64 or 128, selected
+  by rounding the live row count up. Each prefix program emits at most 32
+  offsets and includes all previous tiles. One balancing program runs per
+  request. Budget is constant. The runtime row count on the latter path, draft
   capacity, cap values and log threshold use specialization controls. Pointer
   alignment, dtypes, backend and compiler options can still affect caching.
   No dedicated warmup is registered.

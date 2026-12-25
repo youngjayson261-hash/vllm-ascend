@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Threshold-first device allocation for up to 32 independent 32-node proposals.
+"""Threshold-first device allocation for independent 32-node proposals.
 
 Initial physical widths include a root and at least one draft slot. Logical
 counts can be zero. Parent-first descending prefixes come from the original
@@ -12,12 +12,15 @@ import math
 
 import torch
 
+from vllm_ascend.ascend_config import MAX_DEVICE_TREE_REQUESTS
 from vllm_ascend.ops.triton.spec_decode.tree.allocate_tree_prefixes import (
     _allocate_tree_prefixes_kernel,
     _balance_threshold_kernel,
     _device_boundaries_kernel,
     _tau_scan_kernel,
 )
+
+_REQUEST_TILE = 32
 
 
 class DeviceTreeBudget:
@@ -29,8 +32,10 @@ class DeviceTreeBudget:
     """
 
     def __init__(self, max_num_reqs: int, budget: int, tau: float, device: torch.device):
-        if budget != 32 or not 1 <= max_num_reqs <= 32 or not 0 < tau <= 1:
-            raise ValueError("Device tree allocation requires budget=32, max_num_seqs<=32 and 0 < tau <= 1")
+        if budget != 32 or not 1 <= max_num_reqs <= MAX_DEVICE_TREE_REQUESTS or not 0 < tau <= 1:
+            raise ValueError(
+                f"Device tree allocation requires budget=32, max_num_seqs<={MAX_DEVICE_TREE_REQUESTS} and 0 < tau <= 1"
+            )
         self.budget = budget
         self.log_tau = math.log(tau)
         self.first_pass = torch.empty(max_num_reqs + 2, dtype=torch.int32, device=device)
@@ -68,6 +73,8 @@ class DeviceTreeBudget:
             if min(caps) != self.budget:
                 raise ValueError("Short schedules must use the original mixed path")
             width = torch.empty_like(counts)
+            # Grow only the request axis. Node storage and the per-request budget stay fixed.
+            block = max(_REQUEST_TILE, 1 << (rows - 1).bit_length())
             _tau_scan_kernel[(1,)](
                 self.node_scores,
                 req_states.tree_num_nodes,
@@ -76,7 +83,7 @@ class DeviceTreeBudget:
                 rows,
                 k,
                 self.log_tau,
-                32,
+                block,
                 self.budget,
                 enable_auto_bind_sub_block=False,
             )
@@ -91,7 +98,9 @@ class DeviceTreeBudget:
                 self.budget,
                 enable_auto_bind_sub_block=False,
             )
-            _device_boundaries_kernel[(1,)](width, cu, rows, 32, enable_auto_bind_sub_block=False)
+            _device_boundaries_kernel[((rows + _REQUEST_TILE - 1) // _REQUEST_TILE,)](
+                width, cu, rows, block, _REQUEST_TILE, enable_auto_bind_sub_block=False
+            )
             return cu, cu, k, counts
         _allocate_tree_prefixes_kernel[(1,)](
             self.node_scores,

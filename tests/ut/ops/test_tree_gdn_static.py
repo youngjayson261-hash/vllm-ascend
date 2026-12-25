@@ -4,11 +4,77 @@
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
+import numpy as np
 import pytest
 import torch
+from vllm.config.compilation import CUDAGraphMode
 
 from vllm_ascend.ops import gdn_attn_builder as gdn
-from vllm_ascend.worker.v2.model_states.tree_mamba_hybrid import _copy_active_tree_rows
+from vllm_ascend.worker.v2.model_states.tree_mamba_hybrid import (
+    AscendTreeMambaHybridModelState,
+    _copy_active_tree_rows,
+)
+from vllm_ascend.worker.v2.spec_decode.tree.state_rollback import allocate_tree_verify_plan_buffers
+
+
+@pytest.mark.parametrize("budget", [32, 64])
+@pytest.mark.parametrize("ragged", [False, True], ids=["uniform", "ragged"])
+@pytest.mark.parametrize("max_reqs", [1, 4], ids=["single", "tail"])
+def test_single_request_gdn_page_binding(budget, ragged, max_reqs):
+    """Exercise the real host binding before any topology or device work."""
+    slots = budget + 1
+    builder = object.__new__(gdn.AscendGDNHostMetadataBuilder)
+    builder.spec_tree_slots = slots
+    builder.spec_conv_width = 3
+    builder.num_accepted_tokens = torch.zeros(1, dtype=torch.int32)
+    builder.spec_conv_prefix_src = torch.zeros((1, 2), dtype=torch.int32)
+    builder.spec_conv_window_rows = torch.zeros((slots, 3), dtype=torch.int32)
+    builder.spec_state_indices_tensor = torch.zeros((1, slots), dtype=torch.int32)
+    builder.spec_init_state_indices = torch.zeros((1, slots), dtype=torch.int32)
+    builder.spec_verify_plan_buffers = allocate_tree_verify_plan_buffers(slots, 1, torch.device("cpu"))
+    builder._using_full_tree_inputs = False
+    builder._tree_input_layouts = None
+    builder._full_tree_by_width = {}
+    groups = [[SimpleNamespace(get_metadata_builder=Mock(return_value=builder))]]
+
+    state = object.__new__(AscendTreeMambaHybridModelState)
+    state._tree_slots = slots
+    state._gdn_tree_graph_groups = None
+    state._gdn_tree_graph_pools = {}
+    state.num_accepted_tokens_gpu = builder.num_accepted_tokens
+    state.vllm_config = SimpleNamespace(
+        scheduler_config=SimpleNamespace(max_num_seqs=max_reqs, async_scheduling=False),
+        parallel_config=SimpleNamespace(pipeline_parallel_size=1),
+    )
+    state._tree_buffers = Mock(side_effect=RuntimeError("stop after binding"))
+    batch = SimpleNamespace(
+        num_reqs_after_padding=1,
+        num_draft_tokens_per_req=None,
+        idx_mapping=torch.zeros(1, dtype=torch.long),
+        is_prefilling_np=np.zeros(1, dtype=bool),
+        prefill_runs_as_decode_np=None,
+    )
+    config = SimpleNamespace(ragged_verify=ragged)
+    with patch("vllm_ascend.ascend_config.get_tree_spec_config", return_value=config):
+        # Capture with a dummy row, then alternate short and full requests.
+        for capture, width in ((True, slots), (False, 16), (False, slots), (False, 16)):
+            batch.num_reqs = 0 if capture else 1
+            batch.num_tokens = batch.num_tokens_after_padding = width
+            with pytest.raises(RuntimeError, match="stop after binding"):
+                state._build_tree_attention_metadata(batch, CUDAGraphMode.FULL, (), None, groups, None, capture)
+            plan = builder.spec_verify_plan_buffers.views(1, slots)
+            direct = max_reqs == 1 and not ragged
+            assert builder._using_full_tree_inputs == direct
+            for packed, verify in (
+                (builder.spec_state_indices_tensor[0], plan.state_indices),
+                (builder.spec_init_state_indices[0], plan.init_state_indices),
+            ):
+                assert (packed.data_ptr() == verify.data_ptr()) == direct
+                if ragged and width < slots:
+                    packed[width:].zero_()
+                    verify[width:].fill_(-1)
+                    assert (packed[width:] == 0).all()
+                    assert (verify[width:] == -1).all()
 
 
 def test_shrinking_graph_clears_rows_outside_current_view():

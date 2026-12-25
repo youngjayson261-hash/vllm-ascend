@@ -155,6 +155,23 @@ class TestGlobalRaggedGraphs(unittest.TestCase):
             self.assertIn((min(4, s // 2), s, None), shapes)
         self.assertEqual(len(shapes), 9)
 
+    def test_short_device_decode_keeps_real_layout_and_requires_full(self):
+        for widths in ((17, 33), (1, 33), (17, 17), (1,)):
+            tokens = dict(enumerate(widths))
+            batch = SimpleNamespace(
+                num_scheduled_tokens=tokens,
+                total_num_scheduled_tokens=sum(widths),
+                scheduled_spec_decode_tokens={i: list(range(w - 1)) for i, w in tokens.items()},
+            )
+            self.assertIs(admitted.compact_device_batch(batch, 32, (16, 24)), batch)
+            self.assertEqual(tuple(tokens.values()), widths)
+            args = len(widths), sum(widths)
+            desc = _Desc(56, 2, uniform_token_count=None, max_query_len=33)
+            admitted.check_short_device_decode(desc, *args, packed_full=True, global_limit=2)
+            for bad, full in ((desc, False), (replace(desc, num_tokens=0), True), (replace(desc, num_reqs=1), True)):
+                with self.assertRaisesRegex(RuntimeError, "Short device decode"):
+                    admitted.check_short_device_decode(bad, *args, packed_full=full, global_limit=2)
+
     def test_device_capacity_uses_actual_requests_and_preserves_scheduler(self):
         tokens = {"x": 33, "y": 33, "z": 33}
         drafts = {key: list(range(32)) for key in tokens}

@@ -442,7 +442,8 @@ The default `tau: 0` leaves pruning disabled.
 
 For Budget 32, you can preselect a Packed FULL graph for each active request
 count. This optional mode uses FA3, synchronous scheduling, DP 1, a positive
-`tau`, and at most 32 requests. Omit the device table to keep the original
+`tau`, and at most 128 requests. The actual capacity also depends on KV
+cache and graph memory. Omit the device table to keep the original
 width selection. The following fields belong to `tree_spec_config`.
 
 | Field | Type | Default | Behavior |

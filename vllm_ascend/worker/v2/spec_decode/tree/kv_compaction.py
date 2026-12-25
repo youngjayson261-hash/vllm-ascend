@@ -21,8 +21,8 @@ class TreeKVCacheCompactor:
     per-layer gather/scatter is one replay instead of many launches.
     ``idx_mapping`` / ``path_node_ids`` are copied into persistent
     buffers; block tables and ``num_computed`` are live tensors captured
-    by address. Graph gather uses preallocated scratch. Missing gears or
-    capture failure fall back to the same eager ops.
+    by address. Graph gather uses preallocated scratch. Device allocation
+    requires a captured graph for every request count.
     """
 
     def __init__(self, runner, *, bind_groups=bind_linear_kv):
@@ -65,6 +65,8 @@ class TreeKVCacheCompactor:
                 self._graphs[num_reqs] = graph
                 logger.info("Captured tree KV compact ACLGraph num_reqs=%s", num_reqs)
             except Exception as exc:
+                if getattr(self.runner, "_tree_device_sizes", None) is not None:
+                    raise RuntimeError(f"FULL tree KV compaction capture failed for {num_reqs} requests") from exc
                 logger.warning(
                     "Tree KV compact ACLGraph capture failed for num_reqs=%s; eager fallback for this size. %s",
                     num_reqs,
@@ -89,6 +91,8 @@ class TreeKVCacheCompactor:
         )
         if graph is not None:
             graph.replay()
+        elif getattr(self.runner, "_tree_device_sizes", None) is not None:
+            raise RuntimeError(f"Missing FULL tree KV compaction graph for {num_reqs} requests")
         else:
             self._compact(num_reqs)
 
